@@ -30,6 +30,7 @@ services:
       # - SUBUTF8_UPDATE_CHECK=0
     volumes:
       # Settings and the list of converted files; they survive updates of the container.
+      # While a video is read, its subtitles are taken out here for a moment.
       - subutf8-data:/data
       # Converted files, in a folder for each day, such as 2026-09-27. Create this folder
       # before starting, so it belongs to PUID and PGID.
