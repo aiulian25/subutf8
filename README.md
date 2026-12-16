@@ -2,10 +2,10 @@
 
 **Convert subtitle files to UTF-8, safely, without touching their timing or text**
 
-SubUTF8 converts the text encoding of `.srt` subtitle files to UTF-8 without changing subtitle content or timing. It detects the old encoding, shows a preview before anything is written, and never writes over the originals. Every output is UTF-8 with a byte-order mark, the form MKVToolNix, media players and TVs recognise. Run it as a small Docker container on a server or NAS, **or** install it as a desktop app (`.deb` / `.rpm` / AppImage).
+SubUTF8 converts the text encoding of `.srt` subtitle files to UTF-8 without changing subtitle content or timing, and does the same for the SRT subtitles inside videos such as `.mkv` and `.mp4`. It detects the old encoding, shows a preview before anything is written, and never writes over the originals. Every output is UTF-8 with a byte-order mark, the form MKVToolNix, media players and TVs recognise. Run it as a small Docker container on a server or NAS, **or** install it as a desktop app (`.deb` / `.rpm` / AppImage).
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Version](https://img.shields.io/badge/version-1.2.0-green.svg)
+![Version](https://img.shields.io/badge/version-1.3.0-green.svg)
 ![Platform](https://img.shields.io/badge/platform-linux%2Famd64-lightgrey.svg)
 
 ---
@@ -44,6 +44,7 @@ SubUTF8 converts the text encoding of `.srt` subtitle files to UTF-8 without cha
 - **Mixed files** — a file that is part UTF-8 and part another encoding keeps its UTF-8 lines, and only the rest is converted.
 - **Old file names** — files whose names were written in an old encoding, such as `Fată.srt` from an old archive, are read with the file's own encoding, and their outputs get proper UTF-8 names.
 - **Garbled files** — a UTF-8 file that was misread before it was saved, such as "Bunã dimineaþa!", shows the line as it is and repaired ("Bună dimineaţa!"), and you choose Repair or Keep as it is.
+- **Subtitles inside videos** — choose a video (`.mkv`, `.mp4`, `.m4v`, `.mov`, `.ts`, `.m2ts`, `.avi`, `.ogm`, `.webm` and more), and each subtitle track in it becomes a file in the list, with the language the video gives it. MP4's own subtitles and TV teletext count as SRT, ASS, SSA and WebVTT tracks become SRT, and Blu-ray and DVD subtitles made of pictures (PGS, VobSub) are read with OCR. It converts like any other, to `Film.ro.srt` or `Film.ro.forced.srt` beside the video, which players pair with it. The video is never changed. Uses MKVToolNix.
 - **Never guesses silently** — when detection is unsure, the file waits as *Needs review*; the preview shows its text in the encoding you pick before anything is written.
 - **Exact** — cue numbers, timings, text, markup such as `<i>`, blank lines and line endings (CRLF, LF, CR, even mixed) are kept byte for byte. Only the encoding changes.
 - **Recognised as UTF-8** — every output starts with a UTF-8 byte-order mark, so MKVToolNix and players identify it. Files that are already UTF-8 get the mark too.
@@ -66,7 +67,7 @@ SubUTF8 converts the text encoding of `.srt` subtitle files to UTF-8 without cha
 ### Interface
 - **File-manager selection** — click, Ctrl+click, Shift+click, Ctrl+A, the arrow keys and Delete, in the file list and in Browse.
 - **Drag and drop** — files and whole folders.
-- **Desktop app** — its own window with the app icon in the taskbar and menu, the system's file picker, and "Open with SubUTF8" for `.srt` files.
+- **Desktop app** — its own window with the app icon in the taskbar and menu, the system's file picker, and "Open with SubUTF8" for `.srt` files and videos.
 - **Docker** — an in-app browser for the mounted folders, with breadcrumbs, a filter, a selection kept across folders and full keyboard use.
 
 ---
@@ -84,7 +85,7 @@ docker compose up -d
 
 Create the output folder before the first start, so it belongs to you (`PUID`/`PGID`). Open **http://&lt;server-ip&gt;:61880** from any machine on your network.
 
-> **Just pull, never build.** `ghcr.io/aiulian25/subutf8:latest` is a ready-made `linux/amd64` image.
+> **Just pull, never build.** `ghcr.io/aiulian25/subutf8:latest` is a ready-made `linux/amd64` image, about 38 MB to download.
 
 ### Desktop (deb / rpm / AppImage — x86_64)
 
@@ -92,20 +93,22 @@ Download the latest release from the [Releases page](https://github.com/aiulian2
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt install ./subutf8_1.2.0_amd64.deb
+sudo apt install ./subutf8_1.3.0_amd64.deb
 ```
 
 **Fedora / RHEL:**
 ```bash
-sudo dnf install ./subutf8-1.2.0-1.x86_64.rpm
+sudo dnf install ./subutf8-1.3.0-1.x86_64.rpm
 ```
+
+The `.deb` and `.rpm` also install MKVToolNix, which reads the subtitles inside videos, and Tesseract with English and Romanian, which reads those made of pictures. RHEL and the systems built from it have no MKVToolNix of their own: add the repository from [MKVToolNix's downloads page](https://mkvtoolnix.download/downloads.html) first.
 
 **AppImage (any distro):**
 ```bash
-chmod +x SubUTF8-1.2.0-x86_64.AppImage
-./SubUTF8-1.2.0-x86_64.AppImage
+chmod +x SubUTF8-1.3.0-x86_64.AppImage
+./SubUTF8-1.3.0-x86_64.AppImage
 ```
-The first launch adds SubUTF8 to your application menu; `./SubUTF8-1.2.0-x86_64.AppImage --remove-integration` takes it out again. Uninstalling leaves your settings and history in `~/.config/subutf8`; delete that folder to remove them too.
+The first launch adds SubUTF8 to your application menu; `./SubUTF8-1.3.0-x86_64.AppImage --remove-integration` takes it out again. To read the subtitles inside videos, the AppImage uses your system's MKVToolNix, and for those made of pictures its Tesseract: install `mkvtoolnix`, and `tesseract-ocr` with `tesseract-ocr-ron` (on Fedora, `tesseract` with `tesseract-langpack-ron`). Uninstalling leaves your settings and history in `~/.config/subutf8`; delete that folder to remove them too.
 
 ### Updating
 
@@ -122,6 +125,8 @@ The first launch adds SubUTF8 to your application menu; `./SubUTF8-1.2.0-x86_64.
 | Docker | Engine 20.10 or newer, with Compose v2 (`docker compose`) |
 | Desktop packages | x86_64: Ubuntu 22.04+, Debian 12+, Fedora 43+; the AppImage runs on any of them |
 | Desktop window | WebKitGTK 4.1, which the `.deb` and `.rpm` install. Without it the app opens in your browser |
+| Subtitles inside videos | MKVToolNix: in the Docker image; the `.deb` and `.rpm` install it; the AppImage uses the system's. MP4's subtitles need version 75 or newer, which Ubuntu 22.04 and Debian 12 do not ship |
+| Subtitles made of pictures | Tesseract with English and Romanian: in the Docker image; the `.deb` and `.rpm` install them; the AppImage uses the system's |
 
 There are no arm64 builds.
 
@@ -129,7 +134,7 @@ There are no arm64 builds.
 
 ## Using it
 
-1. Add files with **Add files…** or **Add folder…**, which open the system's file picker, or drag `.srt` files or whole folders onto the window. In Docker, **Browse…** shows the mounted folders.
+1. Add files with **Add files…** or **Add folder…**, which open the system's file picker, or drag `.srt` files or whole folders onto the window. In Docker, **Browse…** shows the mounted folders. Choose a video, such as `.mkv` or `.mp4`, the same way to add the SRT subtitles inside it, one row per track; adding a folder adds only its `.srt` files, and says how many videos it holds.
 2. Check each file's encoding and status. Select a file to preview its text; if it reads wrongly or needs review, choose another encoding. Lists select as in a file manager: Ctrl+click, Shift+click, Ctrl+A, the arrow keys and Delete.
 3. In **Settings**, optionally set the subtitle language, which adds a tag such as `Film.ro.srt`, where to write, and what to do when an output already exists. They apply at once and are kept for next time, with the theme.
 4. Press **Convert to UTF-8** and read the results. Skipped or failed files are tried again on the next Convert, for example after choosing to overwrite.
@@ -154,7 +159,7 @@ In Docker, **Settings → Watch folders** adds folders whose new subtitles are c
 
 ### Volume mounts
 
-Everything mounted under `/media` or `/mnt` shows up in Browse and can be watched. `/output` receives converted files, in a folder for each day, and `/data` keeps the settings and the history. Add `:ro` to the subtitle folders to protect the originals; converted files then go to `/output`.
+Everything mounted under `/media` or `/mnt` shows up in Browse and can be watched. `/output` receives converted files, in a folder for each day, and `/data` keeps the settings and the history, and, for a moment, the subtitles taken out of a video. Add `:ro` to the subtitle folders to protect the originals; converted files then go to `/output`.
 
 ```yaml
 volumes:
@@ -180,7 +185,8 @@ volumes:
 
 - **No login.** Anyone who can reach the port can convert subtitles in the mounted folders. Use it on a trusted network, or put a reverse proxy with HTTPS and a login in front of it and add the proxy's host name to `SUBUTF8_ALLOWED_HOSTS`.
 - **Other websites are kept out.** Every request needs a header a web page on another site cannot add, and requests naming any host other than an IP address, `localhost` or an allowed name are rejected.
-- **Small and locked down.** The image holds one static program on `scratch`, runs as a non-root user with a read-only file system and no Linux capabilities, and reads and writes only the mounted folders.
+- **Locked down.** The image holds the program, MKVToolNix and Tesseract on a minimal Alpine Linux, runs as a non-root user with a read-only file system and no Linux capabilities, and reads and writes only the mounted folders.
+- **Videos** — MKVToolNix gets only the video you chose, opened and checked by SubUTF8, never its path. It runs without a shell and with an empty environment, writes only into a private folder in SubUTF8's data folder that is removed straight away, and is stopped by Cancel or when a track passes 16 MiB. Videos are never changed.
 - **Desktop** — the app listens on `127.0.0.1` only, on a new random port at each launch, and every request carries a secret token.
 - **Updates** — the check and the download talk to GitHub only, over HTTPS; a download is kept only if its size and SHA-256 match the release's, and is checked again just before installing. SubUTF8 never runs as root: the package manager installs through `pkexec`, which asks for your password. The container never updates itself.
 - **Your data** — settings and the history of converted files (file names and paths, never subtitle text) stay in `~/.config/subutf8` on the desktop or `/data` in Docker, readable only by you.
@@ -196,10 +202,26 @@ volumes:
 - **"The output file already exists"** — choose Rename or Overwrite under *If the output exists* and press Convert again.
 - **A file shows *Needs review*** — select it, look at the preview, and pick the encoding that makes the text read correctly.
 - **The desktop window does not open** — install WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora). Until then the app opens in your browser.
+- **"MKVToolNix is not installed, so subtitles inside videos cannot be read"** — install the `mkvtoolnix` package, which the AppImage needs, and start SubUTF8 again.
+- **"MKVToolNix 65.0.0 cannot read the subtitles in MP4 videos; version 75 or newer can."** — Ubuntu 22.04 and Debian 12 ship an older MKVToolNix. Install a newer one from [MKVToolNix's downloads page](https://mkvtoolnix.download/downloads.html), which has repositories for both, and start SubUTF8 again, or use the Docker image.
+- **"Tesseract is not installed, so subtitles made of pictures cannot be read."** — the AppImage needs Tesseract from your system: see the AppImage section above, and start SubUTF8 again.
+- **Text read from pictures has a wrong letter** — OCR reads pictures, so check its text in the preview before converting. For Romanian, Settings → Romanian letters → ș ț (correct) also fixes the cedilla letters ş ţ it often gives.
+- **"Videos cannot be dropped into the browser; use Browse."** — a browser would have to upload the whole video. Choose it in **Browse…**, or, on the desktop, drop it onto SubUTF8's window.
 
 ---
 
 ## What's New
+
+### v1.3.0
+
+- **Subtitles inside videos.** Choose a video, such as `.mkv`, `.mp4`, `.m4v`, `.mov`, `.ts`, `.m2ts` or `.avi`, and each SRT subtitle track in it becomes a file in the list, MP4's own subtitles and TV teletext included, with its language from the video, such as "Track 2 · Română · forced". It is detected, previewed, repaired when it was garbled, and converted to `Film.ro.srt` or `Film.ro.forced.srt` beside the video, which players pair with it. The video is never changed.
+- **Videos are read when you choose them.** Reading a video means reading all of it, so it happens only for the videos you pick, with progress and Cancel. Adding a folder still adds its `.srt` files only, and says how many videos it holds. In a browser, choose videos in **Browse…**.
+- **ASS, SSA and WebVTT become SRT**, with their timings, line breaks and italic, bold and underline; styles and positions are dropped.
+- **Subtitles made of pictures, read with OCR.** Blu-ray (PGS) and DVD (VobSub) subtitles are read with Tesseract, in English or Romanian out of the box. OCR can mistake a letter, so the preview asks you to check the text.
+- **MKVToolNix and Tesseract included.** The Docker image now holds both on Alpine Linux, about 38 MB to download. The `.deb` and `.rpm` install them with SubUTF8. The AppImage uses yours: install `mkvtoolnix` to read videos, and Tesseract for pictures. MP4's subtitles need MKVToolNix 75 or newer.
+- **Converted copies recognised from the history.** A subtitle SubUTF8 wrote is left alone when its folder is added again, as long as it is exactly as written, also when its original was a video or a dropped file.
+
+Settings and the history carry over. Desktop: update from **Settings → Updates**, which installs MKVToolNix and Tesseract too; on RHEL and the systems built from it, add MKVToolNix's repository first. Docker: `docker compose pull && docker compose up -d`.
 
 ### v1.2.0
 
@@ -235,4 +257,4 @@ The first public release.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The licences of the included Rust crates ship inside the image and with every package.
+MIT — see [LICENSE](LICENSE). The licences of the included Rust crates ship inside the image and with every package. The Docker image also contains MKVToolNix, Tesseract and the Alpine Linux packages they need, under their own licences, such as the GPL and Apache-2.0. `/licenses/ALPINE-PACKAGES.txt` in the image lists each with its licence and its source, and offers the sources; `/licenses/TESSERACT-MODELS.txt` gives the source and licence of Tesseract's English and Romanian models.
