@@ -6,11 +6,13 @@ use std::path::{Component, Path};
 use encoding_rs::{Encoding, UTF_8};
 
 use crate::constants::{
-    DROPPED_NAME_PATH_SEPARATORS, FIRST_OUTPUT_NUMBER, LANGUAGE_TAG_SEPARATOR, MAXIMUM_NAME_BYTES,
-    SRT_EXTENSION,
+    DROPPED_NAME_PATH_SEPARATORS, FIRST_OUTPUT_NUMBER, FORCED_NAME_PART,
+    HEARING_IMPAIRED_NAME_PART, LANGUAGE_TAG_SEPARATOR, MAXIMUM_NAME_BYTES, NAME_PART_SEPARATOR,
+    SRT_EXTENSION, VIDEO_EXTENSIONS,
 };
 use crate::decoding::decode_strictly;
 use crate::language::SubtitleLanguage;
+use crate::video_track::SubtitleTrack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
@@ -37,12 +39,37 @@ pub fn split_srt_name(file_name: &str) -> Option<(&str, &str)> {
 /// NAME-01 for a name in any encoding: the extension is ASCII in every encoding that can hold
 /// names (NAME-11), so it is found in the bytes.
 pub fn split_srt_name_bytes(file_name: &[u8]) -> Option<(&[u8], &[u8])> {
-    let extension_start = file_name.len().checked_sub(SRT_EXTENSION.len())?;
-    let (name, extension) = file_name.split_at(extension_start);
-    if name.is_empty() || !extension.eq_ignore_ascii_case(SRT_EXTENSION.as_bytes()) {
+    split_extension(file_name, SRT_EXTENSION)
+}
+
+/// VIDEO-01 for a name in any encoding: a `.mkv` or `.mks` file, in any letter case.
+pub fn is_video_name_bytes(file_name: &[u8]) -> bool {
+    split_video_name_bytes(file_name).is_some()
+}
+
+/// VIDEO-01: the name part and the `.mkv` or `.mks` extension, keeping their letter case.
+fn split_video_name(file_name: &str) -> Option<(&str, &str)> {
+    let (name, _) = split_video_name_bytes(file_name.as_bytes())?;
+    Some(file_name.split_at(name.len()))
+}
+
+fn split_video_name_bytes(file_name: &[u8]) -> Option<(&[u8], &[u8])> {
+    VIDEO_EXTENSIONS
+        .iter()
+        .find_map(|extension| split_extension(file_name, extension))
+}
+
+/// A name part that is not empty, and `extension` in any letter case.
+fn split_extension<'name>(
+    file_name: &'name [u8],
+    extension: &str,
+) -> Option<(&'name [u8], &'name [u8])> {
+    let extension_start = file_name.len().checked_sub(extension.len())?;
+    let (name, found_extension) = file_name.split_at(extension_start);
+    if name.is_empty() || !found_extension.eq_ignore_ascii_case(extension.as_bytes()) {
         return None;
     }
-    Some((name, extension))
+    Some((name, found_extension))
 }
 
 /// NAME-11: the name a file's outputs are named after: its own name when it is UTF-8, else that
@@ -76,6 +103,36 @@ pub fn candidate_names<'input>(
         .filter(move |number| Some(*number) != plain_number)
         .map(move |number| compose(name, Some(number), language, extension));
     Ok(iter::once(plain).chain(numbered))
+}
+
+/// NAME-12: a track's output names in the order to try. The first is the video's name with the
+/// track's language tag, then `forced` and `sdh` as its flags say; it never needs NAME-03's
+/// number, because it cannot take the video's name. The rest carry the lowest free numbers
+/// before the extension, so every name still starts with the video's and players pair them.
+pub fn track_candidate_names(
+    video: &str,
+    language: Option<&SubtitleLanguage>,
+    track: &SubtitleTrack,
+) -> impl Iterator<Item = String> + use<> {
+    let flag_parts = [
+        (track.forced, FORCED_NAME_PART),
+        (track.hearing_impaired, HEARING_IMPAIRED_NAME_PART),
+    ]
+    .into_iter()
+    .filter_map(|(is_set, part)| is_set.then_some(part));
+    let parts = language
+        .map(SubtitleLanguage::tag)
+        .into_iter()
+        .chain(flag_parts);
+    let mut name = String::from(split_video_name(video).map_or(video, |(name, _)| name));
+    for part in parts {
+        name.push(NAME_PART_SEPARATOR);
+        name.push_str(part);
+    }
+    let plain = format!("{name}{SRT_EXTENSION}");
+    let numbered = (FIRST_OUTPUT_NUMBER..)
+        .map(move |number| format!("{name}{NAME_PART_SEPARATOR}{number}{SRT_EXTENSION}"));
+    iter::once(plain).chain(numbered)
 }
 
 /// NAME-02: a name that already ends with the chosen tag, in any letter case, keeps it once.
@@ -190,6 +247,7 @@ pub fn dropped_file_name(raw: &str) -> Result<&str, NamingProblem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video_track::TrackFormat;
     use encoding_rs::{UTF_16LE, WINDOWS_1250, WINDOWS_1252};
 
     fn language(tag: &str) -> SubtitleLanguage {
@@ -288,6 +346,81 @@ mod tests {
         assert_eq!(
             names("Film.ro.srt", Some("ro"), Placement::BesideOriginal, 3),
             ["Film1.ro.srt", "Film2.ro.srt", "Film3.ro.srt"]
+        );
+    }
+
+    fn track_names(
+        video: &str,
+        tag: Option<&str>,
+        forced: bool,
+        hearing_impaired: bool,
+        count: usize,
+    ) -> Vec<String> {
+        let track = SubtitleTrack {
+            id: 1,
+            language: None,
+            name: None,
+            forced,
+            hearing_impaired,
+            format: TrackFormat::SubRip,
+        };
+        let language = tag.map(language);
+        track_candidate_names(video, language.as_ref(), &track)
+            .take(count)
+            .collect()
+    }
+
+    /// NAME-12: the video's whole name, the language tag, `forced` and `sdh`, and never NAME-03's
+    /// number.
+    #[test]
+    fn track_names_follow_the_flags() {
+        let examples = [
+            ("Film.mkv", Some("ro"), false, false, "Film.ro.srt"),
+            ("Film.mkv", Some("ro"), true, false, "Film.ro.forced.srt"),
+            ("Film.mkv", Some("en"), false, true, "Film.en.sdh.srt"),
+            (
+                "Film.mkv",
+                Some("pt-br"),
+                true,
+                true,
+                "Film.pt-BR.forced.sdh.srt",
+            ),
+            ("Film.mkv", None, false, false, "Film.srt"),
+            ("Film.mkv", None, true, false, "Film.forced.srt"),
+            ("Film.MKV", Some("ro"), false, false, "Film.ro.srt"),
+            ("Film.mks", Some("ro"), false, false, "Film.ro.srt"),
+            ("Film.mp4", Some("ro"), false, false, "Film.ro.srt"),
+            ("Film.M2TS", Some("en"), false, false, "Film.en.srt"),
+            ("Film.ts", None, true, false, "Film.forced.srt"),
+            ("Film.ro.mkv", Some("ro"), false, false, "Film.ro.ro.srt"),
+            (
+                "Film.2024.mkv",
+                Some("ro"),
+                false,
+                false,
+                "Film.2024.ro.srt",
+            ),
+        ];
+        for (video, tag, forced, hearing_impaired, expected) in examples {
+            assert_eq!(
+                track_names(video, tag, forced, hearing_impaired, 1),
+                [expected],
+                "{video} {tag:?}"
+            );
+        }
+    }
+
+    /// NAME-12 and NAME-06: numbers go before the extension, so every name starts with the
+    /// video's.
+    #[test]
+    fn track_names_number_before_the_extension() {
+        assert_eq!(
+            track_names("Film.mkv", Some("ro"), false, false, 3),
+            ["Film.ro.srt", "Film.ro.1.srt", "Film.ro.2.srt"]
+        );
+        assert_eq!(
+            track_names("Film.mkv", None, true, false, 2),
+            ["Film.forced.srt", "Film.forced.1.srt"]
         );
     }
 

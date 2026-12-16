@@ -3,6 +3,7 @@ import {
   BROWSE_MODES,
   BROWSE_RAW_KEY_PREFIX,
   BUSY_POLL_MILLISECONDS,
+  CODEC_KINDS,
   DESTINATIONS,
   HIDDEN_NAME_PREFIX,
   IDLE_POLL_MILLISECONDS,
@@ -43,6 +44,7 @@ import {
   fill,
   focusBrowseEntry,
   focusFileRow,
+  isVideoName,
   joinPath,
   problemText,
   renderBrowse,
@@ -76,6 +78,9 @@ const model = {
   // What to do with the folder the desktop window's picker returns next.
   pendingFolderPick: null,
   browse: newBrowse(BROWSE_MODES.files, null),
+  // VIDEO-06: the chosen videos being read, one per request: which one, of how many, and
+  // whether Cancel was pressed.
+  videoRead: null,
 };
 
 function newBrowse(mode, onFolderChosen) {
@@ -104,7 +109,7 @@ function canDownload() {
 }
 
 function isBusy() {
-  return model.app?.conversion != null;
+  return model.app?.conversion != null || model.videoRead !== null;
 }
 
 // UPDATE-03: a download or an install is followed closely, like a conversion.
@@ -198,7 +203,7 @@ function render() {
   }
   renderFiles(app.files, selection, isBusy());
   renderMode(app.mode, app.windowOpen, hasNativePicker());
-  renderProgress(app.files, app.conversion, canDownload());
+  renderProgress(app.files, app.conversion, model.videoRead, canDownload());
   renderWriteSkipped(app.files, app.defaults, isBusy());
   renderUpdateBanner(app.update, model.isBannerDismissed);
   if (app.mode === MODES.container && app.roots.length === 0) {
@@ -318,18 +323,98 @@ function reportAdded(result) {
   if (result.limitReached) {
     messages.push(TEXT.limitReached);
   }
+  // VIDEO-01: a folder's videos are read only when chosen.
+  if (result.videosInFolders > 0) {
+    const template = result.videosInFolders > 1 ? TEXT.videosInFolders : TEXT.videoInFolders;
+    messages.push(fill(template, { count: result.videosInFolders }));
+  }
+  messages.push(...leftOutMessages(result.leftOutTracks));
   if (result.added === 0 && messages.length === 0) {
     messages.push(TEXT.nothingAdded);
   }
   showListMessage(messages.join(" "));
 }
 
+// VIDEO-03: a video's tracks that are not SRT are named by kind, once per video; a track too
+// large gets its reason.
+function leftOutMessages(tracks) {
+  const kindsByVideo = new Map();
+  const messages = [];
+  for (const track of tracks) {
+    const name = fileName(track.video);
+    if (track.reason !== REASONS.notSubrip) {
+      messages.push(fill(TEXT.trackProblem, { name, reason: problemText(track) }));
+      continue;
+    }
+    const kinds = kindsByVideo.get(track.video) ?? [];
+    kinds.push(CODEC_KINDS[track.codec] ?? track.codec);
+    kindsByVideo.set(track.video, kinds);
+  }
+  for (const [video, kinds] of kindsByVideo) {
+    const template = kinds.length > 1 ? TEXT.otherTracks : TEXT.otherTrack;
+    const shownKinds = [...new Set(kinds)].join(TEXT.kindSeparator);
+    messages.push(
+      fill(template, { name: fileName(video), count: kinds.length, kinds: shownKinds }),
+    );
+  }
+  return messages;
+}
+
+// What several add requests did, as one.
+function mergedResults(results) {
+  return {
+    added: results.reduce((sum, result) => sum + result.added, 0),
+    skipped: results.flatMap((result) => result.skipped),
+    limitReached: results.some((result) => result.limitReached),
+    videosInFolders: results.reduce((sum, result) => sum + result.videosInFolders, 0),
+    leftOutTracks: results.flatMap((result) => result.leftOutTracks),
+  };
+}
+
+// A chosen video is known by its name; one sent by its bytes (NAME-11) goes with the other
+// files, and is read without its own progress.
+function isVideoPath(path) {
+  return typeof path === "string" && isVideoName(fileName(path));
+}
+
+// VIDEO-06: chosen videos are read one per request, so the bar can say which one is being read;
+// Cancel stops the one being read and those after it.
+async function readVideos(videos) {
+  const results = [];
+  const reading = { name: "", current: 0, total: videos.length, isCancelled: false };
+  model.videoRead = reading;
+  try {
+    for (const video of videos) {
+      if (reading.isCancelled) {
+        break;
+      }
+      reading.current += 1;
+      reading.name = fileName(video);
+      await refresh();
+      results.push(await api.add([video], false));
+    }
+  } finally {
+    model.videoRead = null;
+  }
+  return results;
+}
+
 async function addPaths(paths, includeSubfolders) {
-  await perform(async () => reportAdded(await api.add(paths, includeSubfolders)));
+  const videos = paths.filter(isVideoPath);
+  const otherPaths = paths.filter((path) => !isVideoPath(path));
+  await perform(async () => {
+    const results = [];
+    if (otherPaths.length > 0) {
+      results.push(await api.add(otherPaths, includeSubfolders));
+    }
+    results.push(...(await readVideos(videos)));
+    reportAdded(mergedResults(results));
+  });
 }
 
 // Dropped into a browser, files arrive as contents only (SAFE-15): folders are walked in the
-// page, hidden entries are skipped (SAFE-14), and only .srt files are sent (NAME-01).
+// page, hidden entries are skipped (SAFE-14), and only .srt files are sent (NAME-01). Videos
+// would have to be uploaded whole, so they are refused (VIDEO-01).
 function droppedEntries(transfer) {
   return [...transfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
 }
@@ -359,8 +444,12 @@ async function collectFiles(entry, files) {
 
 async function uploadFiles(files) {
   const srtFiles = files.filter((file) => file.name.toLowerCase().endsWith(SRT_EXTENSION));
+  const videoCount = files.filter((file) => isVideoName(file.name)).length;
   const messages = [];
-  const skippedCount = files.length - srtFiles.length;
+  if (videoCount > 0) {
+    messages.push(TEXT.videosNotDropped);
+  }
+  const skippedCount = files.length - srtFiles.length - videoCount;
   if (skippedCount > 0) {
     messages.push(fill(TEXT.notSrtDropped, { count: skippedCount }));
   }
@@ -901,7 +990,12 @@ function bindControls() {
   elements.convertButton.addEventListener("click", () => perform(() => api.convert()));
   elements.writeSkippedButton.addEventListener("click", writeSkippedToOutputFolder);
   elements.downloadAllButton.addEventListener("click", downloadConverted);
-  elements.cancelButton.addEventListener("click", () => perform(() => api.cancel()));
+  elements.cancelButton.addEventListener("click", () => {
+    if (model.videoRead) {
+      model.videoRead.isCancelled = true;
+    }
+    return perform(() => api.cancel());
+  });
   elements.quitButton.addEventListener("click", async () => {
     await api.quit().catch(() => null);
     model.isStopped = true;

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -55,6 +56,13 @@ pub struct HistoryRecord {
     pub watched: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<FileStamp>,
+    /// VIDEO-03: for a subtitle from a video, which is the original, the track it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    /// SAFE-18: the output as it was written, so it can be recognised later. Older records have
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_stamp: Option<FileStamp>,
 }
 
 impl HistoryRecord {
@@ -64,8 +72,14 @@ impl HistoryRecord {
             return None;
         };
         let (source, stamp) = match &job.origin {
-            Origin::Disk { path, .. } => (path.clone(), FileStamp::of(path)),
+            Origin::Disk { path, .. } | Origin::Track { video: path, .. } => {
+                (path.clone(), FileStamp::of(path))
+            }
             Origin::Dropped { name, .. } => (PathBuf::from(name), None),
+        };
+        let track = match &job.origin {
+            Origin::Track { track, .. } => Some(track.id),
+            Origin::Disk { .. } | Origin::Dropped { .. } => None,
         };
         Some(Self {
             time: clock::timestamp(),
@@ -78,6 +92,8 @@ impl HistoryRecord {
                 .map(|language| language.tag().to_owned()),
             watched,
             stamp,
+            track,
+            output_stamp: FileStamp::of(output),
         })
     }
 
@@ -169,6 +185,35 @@ impl History {
     pub fn outputs(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.records.iter().map(|record| record.output.clone())
     }
+
+    /// SAFE-18: the outputs recorded with their stamp; a path written again counts as its newest
+    /// record says.
+    pub fn recorded_outputs(&self) -> RecordedOutputs {
+        let by_output = self
+            .records
+            .iter()
+            .filter_map(|record| {
+                let stamp = record.output_stamp?;
+                Some((record.output.clone(), (stamp, record.source.clone())))
+            })
+            .collect();
+        RecordedOutputs { by_output }
+    }
+}
+
+/// SAFE-18: what SubUTF8 wrote, each output as it was written, with its original.
+#[derive(Debug, Clone, Default)]
+pub struct RecordedOutputs {
+    by_output: HashMap<PathBuf, (FileStamp, PathBuf)>,
+}
+
+impl RecordedOutputs {
+    /// The original of `path`, when SubUTF8 wrote it and it is still exactly as written.
+    pub fn original_of(&self, path: &Path) -> Option<&Path> {
+        let (stamp, original) = self.by_output.get(path)?;
+        let is_as_written = FileStamp::of(path).is_some_and(|current| current == *stamp);
+        is_as_written.then_some(original.as_path())
+    }
 }
 
 fn lines(records: &[HistoryRecord]) -> String {
@@ -209,6 +254,8 @@ mod tests {
                 size: 10,
                 modified: 20,
             }),
+            track: None,
+            output_stamp: None,
         }
     }
 
@@ -267,5 +314,50 @@ mod tests {
             reloaded.records.last().unwrap().source,
             Path::new(&format!("/media/Show/{}.srt", many - 1))
         );
+    }
+
+    /// HIST-01 and SAFE-18: a history written before outputs had stamps still loads. An output is
+    /// known as long as it is exactly as its newest record wrote it.
+    #[test]
+    fn outputs_are_known_while_they_are_as_written() {
+        let data = tempfile::tempdir().unwrap();
+        let output = data.path().join("Film.ro.srt");
+        fs::write(&output, "1\n").unwrap();
+        let older = HistoryRecord {
+            source: PathBuf::from("/media/Old.mkv"),
+            output: output.clone(),
+            track: Some(2),
+            output_stamp: Some(FileStamp {
+                size: 0,
+                modified: 0,
+            }),
+            ..record("2026-12-14T10:00:00+02:00", "unused.srt")
+        };
+        let newest = HistoryRecord {
+            source: PathBuf::from("/media/Film.mkv"),
+            output_stamp: FileStamp::of(&output),
+            ..older.clone()
+        };
+        let from_1_2_0 = r#"{"time":"2026-09-27T10:00:00+03:00","source":"/media/Show/Film.srt","output":"/media/Show/Film.ro.srt","encoding":"windows-1250","language":"ro","stamp":{"size":10,"modified":20}}"#;
+        let lines = [
+            String::from(from_1_2_0),
+            serde_json::to_string(&older).unwrap(),
+            serde_json::to_string(&newest).unwrap(),
+        ];
+        fs::write(data.path().join(HISTORY_FILE_NAME), lines.join("\n")).unwrap();
+        let history = History::load(data.path());
+        assert_eq!(history.records.len(), 3);
+        assert_eq!(history.records[0].output_stamp, None);
+        let recorded = history.recorded_outputs();
+        assert_eq!(
+            recorded.original_of(&output),
+            Some(Path::new("/media/Film.mkv"))
+        );
+        assert_eq!(
+            recorded.original_of(Path::new("/media/Show/Film.ro.srt")),
+            None
+        );
+        fs::write(&output, "1\nedited\n").unwrap();
+        assert_eq!(recorded.original_of(&output), None);
     }
 }

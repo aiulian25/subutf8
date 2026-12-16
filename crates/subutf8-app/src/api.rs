@@ -27,8 +27,8 @@ use crate::instance;
 use crate::json_path::JsonPath;
 use crate::server::{AppState, lock};
 use crate::session::{
-    FilePreview, SessionProblem, SessionSettings, detect_again, gather, origin_bytes, prepare,
-    preview_file, read_file,
+    FilePreview, SessionProblem, SessionSettings, VideoReading, detect_again, gather, origin_bytes,
+    prepare, preview_file, read_file, read_videos,
 };
 use crate::settings::Mode;
 use crate::update::{self, Step, UpdateProblem};
@@ -188,22 +188,50 @@ fn requested_paths(paths: Vec<JsonPath>) -> Result<Vec<PathBuf>, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, Reason::InvalidPath))
 }
 
-/// Reads and classifies outside the session lock, so the interface stays responsive.
+/// Reads and classifies outside the session lock, so the interface stays responsive. Chosen
+/// videos are read there too (VIDEO-02), and Cancel stops them (VIDEO-06). The history tells
+/// SubUTF8's own outputs (SAFE-18).
 pub async fn add_paths(
     app: &AppState,
     paths: Vec<PathBuf>,
     include_subfolders: bool,
 ) -> Result<AddedView, ApiError> {
-    let (room, language) = {
-        let session = app.session();
-        (session.room_left(), session.settings.language.clone())
+    let (room, memory_room, language, cancel) = {
+        let mut session = app.session();
+        let language = session.settings.language.clone();
+        let cancel = session.start_video_read();
+        (session.room_left(), session.memory_room(), language, cancel)
     };
-    let area = app.settings.allowed_area.clone();
-    let mut gathered =
-        blocking(move || gather(&paths, include_subfolders, &area, room, language.as_ref()))
-            .await?;
-    let added = app.session().add(std::mem::take(&mut gathered.prepared));
-    Ok(gathered_view(added, gathered))
+    let recorded = app.history().recorded_outputs();
+    let settings = Arc::clone(&app.settings);
+    let found = blocking(move || {
+        let mut gathered = gather(
+            &paths,
+            include_subfolders,
+            &settings.allowed_area,
+            room,
+            language.as_ref(),
+            &recorded,
+        );
+        let reading = VideoReading {
+            tools: settings.video_tools.as_ref(),
+            data_folder: &settings.data_folder,
+            cancel: &cancel,
+        };
+        let videos = std::mem::take(&mut gathered.videos);
+        let room_left = room.saturating_sub(gathered.prepared.len());
+        let read = read_videos(&videos, room_left, memory_room, language.as_ref(), &reading);
+        (gathered, read)
+    })
+    .await;
+    app.session().finish_video_read();
+    let (mut gathered, mut read) = found?;
+    let prepared = std::mem::take(&mut gathered.prepared)
+        .into_iter()
+        .chain(std::mem::take(&mut read.prepared))
+        .collect();
+    let added = app.session().add(prepared);
+    Ok(gathered_view(added, gathered, read))
 }
 
 #[derive(Debug, Deserialize)]
@@ -732,7 +760,7 @@ pub async fn restart_after_update(State(app): State<AppState>) -> Result<StatusC
     instance::remove(app.settings.listen_address.port());
     update::start_new_copy(&package)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, Reason::Internal))?;
-    app.session().cancel_conversion();
+    app.session().cancel();
     let _ = app.shutdown.send(true);
     Ok(StatusCode::ACCEPTED)
 }
@@ -772,9 +800,9 @@ pub async fn convert(State(app): State<AppState>) -> Result<StatusCode, ApiError
     Ok(StatusCode::ACCEPTED)
 }
 
-/// UI-06: stops after the current file.
+/// UI-06 and VIDEO-06: stops the conversion after the current file, and any video being read.
 pub async fn cancel(State(app): State<AppState>) -> StatusCode {
-    app.session().cancel_conversion();
+    app.session().cancel();
     StatusCode::NO_CONTENT
 }
 
@@ -783,7 +811,7 @@ pub async fn quit(State(app): State<AppState>) -> Result<StatusCode, ApiError> {
     if app.settings.mode == Mode::Container {
         return Err(ApiError::new(StatusCode::FORBIDDEN, Reason::NotAvailable));
     }
-    app.session().cancel_conversion();
+    app.session().cancel();
     let _ = app.shutdown.send(true);
     Ok(StatusCode::ACCEPTED)
 }
@@ -792,13 +820,15 @@ pub async fn quit(State(app): State<AppState>) -> Result<StatusCode, ApiError> {
 mod tests {
     use super::*;
     use crate::constants::{
-        ADD_ROUTE, BROWSE_ROUTE, CLEAR_ROUTE, CONVERT_ROUTE, DEFAULTS_ROUTE, HISTORY_ROUTE,
-        LANGUAGES_ROUTE, MAXIMUM_UPLOAD_BYTES, RESTORE_DEFAULTS_ROUTE, STATE_ROUTE, UPLOAD_ROUTE,
+        ADD_ROUTE, BROWSE_ROUTE, CANCEL_ROUTE, CLEAR_ROUTE, CONVERT_ROUTE, DEFAULTS_ROUTE,
+        HISTORY_ROUTE, LANGUAGES_ROUTE, MAXIMUM_UPLOAD_BYTES, RESTORE_DEFAULTS_ROUTE, STATE_ROUTE,
+        UPLOAD_ROUTE,
     };
     use crate::json_path::encode_hex;
+    use crate::server::router;
     use crate::test_support::{
-        api_request, call, fixture_output, fixture_source, parity_set, route, send, test_app,
-        wait_for_conversion,
+        ASS_SUBTITLES, USF_SUBTITLES, api_request, call, fixture_output, fixture_source, mux_video,
+        parity_set, route, send, test_app, test_state, wait_for_conversion,
     };
     use axum::body::Body;
     use axum::http::Method;
@@ -807,6 +837,7 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::Ordering;
     use subutf8_core::language::with_romanian_comma_letters;
 
     async fn post(app: &axum::Router, path: &str, body: Value) -> (StatusCode, Value) {
@@ -1420,5 +1451,189 @@ mod tests {
 
     async fn post_to(app: &axum::Router, full_route: &str, body: Value) -> (StatusCode, Value) {
         call(app, Method::POST, full_route, Some(body)).await
+    }
+
+    /// A Romanian SubRip track named "Română", a forced one, and an English ASS track.
+    fn mixed_video(folder: &Path) -> PathBuf {
+        let signs = folder.join("signs.ass");
+        fs::write(&signs, ASS_SUBTITLES).unwrap();
+        let video = folder.join("Film.mkv");
+        let long = fixture_source("windows-1250-romanian");
+        let short = fixture_source("short-romanian");
+        mux_video(
+            &video,
+            &[
+                (
+                    "--sub-charset 0:windows-1250 --language 0:ro --track-name 0:Română",
+                    &long,
+                ),
+                (
+                    "--sub-charset 0:windows-1250 --language 0:ro --forced-display-flag 0:1",
+                    &short,
+                ),
+                ("--language 0:en", &signs),
+            ],
+        );
+        video
+    }
+
+    /// The fixture's output, with the blank line `mkvextract` ends every track with.
+    fn track_output(fixture: &str) -> String {
+        format!("{}\n", fixture_output(fixture))
+    }
+
+    /// VIDEO-01 to VIDEO-05, VIDEO-07, NAME-12, SAFE-01, SAFE-14 and HIST-01: a chosen video's
+    /// text tracks become rows with their own language, its ASS track as SubRip; they convert to
+    /// names after the video, and are recorded with their track and output. Added again, it
+    /// keeps its rows.
+    #[tokio::test]
+    async fn video_tracks_become_rows_that_convert_to_track_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = mixed_video(folder.path());
+        let video_bytes = fs::read(&video).unwrap();
+        let state = test_state(folder.path(), folder.path());
+        let app = router(state.clone());
+        let (status, body) = post(&app, ADD_ROUTE, json!({ "paths": [video] })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["added"], 3);
+        assert_eq!(body["leftOutTracks"], json!([]));
+        let (_, listed) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        let files = listed["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["name"], "Film.mkv");
+        assert_eq!(files[0]["language"], "ro");
+        let named = json!({ "id": 0, "name": "Română", "forced": false, "hearingImpaired": false });
+        assert_eq!(files[0]["track"], named);
+        assert_eq!(files[1]["track"]["forced"], true);
+        assert_eq!(files[2]["track"]["from"], "ass");
+        assert_eq!(files[2]["language"], "en");
+
+        call(&app, Method::POST, &route(CONVERT_ROUTE), None).await;
+        wait_for_conversion(&app).await;
+        let written = |name: &str| fs::read_to_string(folder.path().join(name)).unwrap();
+        assert_eq!(
+            written("Film.ro.srt"),
+            track_output("windows-1250-romanian")
+        );
+        assert_eq!(
+            written("Film.ro.forced.srt"),
+            track_output("short-romanian")
+        );
+        assert_eq!(written("Film.en.srt"), track_output("english-signs"));
+        assert_eq!(fs::read(&video).unwrap(), video_bytes);
+        let records = state.history().search("Film.mkv");
+        let tracks: Vec<Option<u32>> = records.iter().map(|record| record.track).collect();
+        assert_eq!(tracks, [Some(2), Some(1), Some(0)]);
+        assert!(records.iter().all(|record| record.output_stamp.is_some()));
+
+        let (_, again) = post(&app, ADD_ROUTE, json!({ "paths": [video] })).await;
+        assert_eq!(again["added"], 3);
+        let (_, relisted) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        assert_eq!(relisted["files"].as_array().unwrap().len(), 3);
+    }
+
+    /// ENC-22 for a track: one muxed with the wrong character set is repaired like a garbled file.
+    #[tokio::test]
+    async fn garbled_track_is_repaired() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = folder.path().join("Film.mkv");
+        let source = fixture_source("windows-1250-romanian");
+        mux_video(
+            &video,
+            &[("--sub-charset 0:windows-1252 --language 0:ro", &source)],
+        );
+        let app = test_app(folder.path(), folder.path());
+        post(&app, ADD_ROUTE, json!({ "paths": [video] })).await;
+        let (_, state) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        let file = &state["files"][0];
+        assert_eq!(file["status"], "needs-review");
+        assert_eq!(file["problem"]["reason"], "looks-garbled");
+        assert_eq!(file["problem"]["encoding"], "windows-1250");
+        let repair = json!({ "repair": true });
+        let (status, _) = post_to(&app, &file_route(&file["id"], "repair"), repair).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        call(&app, Method::POST, &route(CONVERT_ROUTE), None).await;
+        wait_for_conversion(&app).await;
+        let written = fs::read_to_string(folder.path().join("Film.ro.srt")).unwrap();
+        assert_eq!(written, track_output("windows-1250-romanian"));
+    }
+
+    /// VIDEO-01, VIDEO-03 and VIDEO-06: a video without text tracks SubUTF8 reads and a file that
+    /// is not a video give no rows and say why, with what was left out; a folder's videos are
+    /// counted, not read.
+    #[tokio::test]
+    async fn videos_that_give_no_rows_are_reported() {
+        let folder = tempfile::tempdir().unwrap();
+        let signs = folder.path().join("signs.usf");
+        fs::write(&signs, USF_SUBTITLES).unwrap();
+        let only_signs = folder.path().join("Signs.mkv");
+        mux_video(&only_signs, &[("", &signs)]);
+        let not_matroska = folder.path().join("Fake.mkv");
+        fs::copy(fixture_source("utf8-romanian"), &not_matroska).unwrap();
+        let app = test_app(folder.path(), folder.path());
+        let paths = json!({ "paths": [only_signs, not_matroska] });
+        let (_, body) = post(&app, ADD_ROUTE, paths).await;
+        assert_eq!(body["added"], 0);
+        let reasons: Vec<&str> = body["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|skipped| skipped["problem"]["reason"].as_str())
+            .collect();
+        assert_eq!(reasons, ["no-subrip-tracks", "not-a-video"]);
+        assert_eq!(body["leftOutTracks"][0]["codec"], "S_TEXT/USF");
+
+        let season = folder.path().join("Season");
+        fs::create_dir(&season).unwrap();
+        fs::copy(&only_signs, season.join("E01.mkv")).unwrap();
+        fs::copy(fixture_source("utf8-romanian"), season.join("E01.srt")).unwrap();
+        let (_, added) = post(&app, ADD_ROUTE, json!({ "paths": [season] })).await;
+        assert_eq!(added["added"], 1);
+        assert_eq!(added["videosInFolders"], 1);
+    }
+
+    /// SAFE-18: a video's outputs, added again with their folder, are SubUTF8's converted copies
+    /// of the video, known from the history; an edited one is converted as a new original.
+    #[tokio::test]
+    async fn outputs_of_a_video_are_known_from_the_history() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = mixed_video(folder.path());
+        let app = test_app(folder.path(), folder.path());
+        post(&app, ADD_ROUTE, json!({ "paths": [video] })).await;
+        call(&app, Method::POST, &route(CONVERT_ROUTE), None).await;
+        wait_for_conversion(&app).await;
+        let edited = folder.path().join("Film.ro.forced.srt");
+        let mut text = fs::read(&edited).unwrap();
+        text.extend_from_slice(b"\n");
+        fs::write(&edited, text).unwrap();
+        post(&app, ADD_ROUTE, json!({ "paths": [folder.path()] })).await;
+        let (_, state) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        let file_row = |name: &str| {
+            state["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|file| file["name"] == name && file["track"].is_null())
+                .cloned()
+                .unwrap()
+        };
+        let copy = file_row("Film.ro.srt");
+        assert_eq!(copy["status"], "skipped");
+        assert_eq!(copy["problem"]["reason"], "converted-copy");
+        assert_eq!(copy["problem"]["relatedName"], "Film.mkv");
+        assert_eq!(file_row("Film.ro.forced.srt")["status"], "ready");
+    }
+
+    /// VIDEO-06: Cancel reaches a video being read.
+    #[tokio::test]
+    async fn cancel_reaches_videos_being_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = test_state(folder.path(), folder.path());
+        let app = router(state.clone());
+        let reading = state.session().start_video_read();
+        let (status, _) = call(&app, Method::POST, &route(CANCEL_ROUTE), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(reading.load(Ordering::Relaxed));
+        state.session().finish_video_read();
     }
 }

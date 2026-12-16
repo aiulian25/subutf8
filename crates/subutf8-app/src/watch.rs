@@ -11,7 +11,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::clock;
 use crate::constants::WATCH_LOG_ENTRIES;
 use crate::defaults::Defaults;
-use crate::history::{FileStamp, HistoryRecord};
+use crate::history::{FileStamp, HistoryRecord, RecordedOutputs};
 use crate::server::{AppState, lock};
 use crate::session::{FileStatus, prepare_listed};
 use crate::views::DestinationName;
@@ -185,7 +185,8 @@ fn convert_settled(
             continue;
         }
         let path = file.path.clone();
-        let prepared = prepare_listed(file, language);
+        // Every output the history records was left out just above.
+        let prepared = prepare_listed(file, language, &RecordedOutputs::default());
         let reading = match prepared.status() {
             FileStatus::Ready(reading) => Some(reading),
             FileStatus::ConvertedCopy(original) => {
@@ -254,7 +255,7 @@ mod tests {
         names
     }
 
-    /// WATCH-01 to WATCH-04.
+    /// WATCH-01 to WATCH-04, and VIDEO-01: a video in a watched folder is never read.
     #[test]
     fn settled_files_convert_once_and_outputs_are_left_alone() {
         let root = tempfile::tempdir().unwrap();
@@ -269,6 +270,7 @@ mod tests {
         )
         .unwrap();
         fs::copy(fixture_source("short-romanian"), watched.join("Short.srt")).unwrap();
+        fs::write(watched.join("Show/Film.mkv"), b"\x1a\x45\xdf\xa3").unwrap();
         look_once(&app, &mut progress);
         assert!(
             lock(&app.watch_log).entries.is_empty(),
@@ -287,7 +289,10 @@ mod tests {
         for _ in 0..3 {
             look_once(&app, &mut progress);
         }
-        assert_eq!(names(&watched.join("Show")), ["Film.srt", "Film1.srt"]);
+        assert_eq!(
+            names(&watched.join("Show")),
+            ["Film.mkv", "Film.srt", "Film1.srt"]
+        );
         let log = lock(&app.watch_log);
         assert_eq!(log.entries.len(), 2);
         assert!(
@@ -302,7 +307,10 @@ mod tests {
         for _ in 0..3 {
             look_once(&app, &mut restarted);
         }
-        assert_eq!(names(&watched.join("Show")), ["Film.srt", "Film1.srt"]);
+        assert_eq!(
+            names(&watched.join("Show")),
+            ["Film.mkv", "Film.srt", "Film1.srt"]
+        );
         assert_eq!(lock(&app.history).search("Film.srt").len(), 1);
     }
 

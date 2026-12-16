@@ -53,8 +53,27 @@ const OUTPUT_FOLDER_TITLE: &str = "Choose the output folder";
 const ADD_LABEL: &str = "_Add";
 const SELECT_LABEL: &str = "_Select";
 const CANCEL_LABEL: &str = "_Cancel";
-const SUBTITLES_FILTER_NAME: &str = "Subtitles (.srt)";
-const SUBTITLES_PATTERN: &str = "*.[sS][rR][tT]";
+const SUBTITLES_FILTER_NAME: &str = "Subtitles and videos";
+/// VIDEO-01: `.srt` files, and the videos whose subtitles are read, in any letter case, as in
+/// `crates/subutf8-core/src/constants.rs`.
+const PICKABLE_PATTERNS: [&str; 16] = [
+    "*.[sS][rR][tT]",
+    "*.[mM][kK][vV]",
+    "*.[mM][kK][sS]",
+    "*.[mM][kK]3[dD]",
+    "*.[wW][eE][bB][mM]",
+    "*.[mM][pP]4",
+    "*.[mM]4[vV]",
+    "*.[mM][oO][vV]",
+    "*.3[gG][pP]",
+    "*.3[gG]2",
+    "*.[mM]2[tT][sS]",
+    "*.[mM][tT][sS]",
+    "*.[tT][sS]",
+    "*.[oO][gG][mM]",
+    "*.[oO][gG][vV]",
+    "*.[aA][vV][iI]",
+];
 /// SAFE-16: the only other pages the window lets through, and only to the system's browser.
 const PROJECT_PAGES: &str = "https://github.com/aiulian25/subutf8/";
 
@@ -203,7 +222,9 @@ fn choose(window: &Window, pick: Pick) -> Vec<PathBuf> {
     if let Pick::Files = pick {
         let filter = gtk::FileFilter::new();
         filter.set_name(Some(SUBTITLES_FILTER_NAME));
-        filter.add_pattern(SUBTITLES_PATTERN);
+        for pattern in PICKABLE_PATTERNS {
+            filter.add_pattern(pattern);
+        }
         dialog.add_filter(filter);
     }
     if dialog.run() != gtk::ResponseType::Accept {

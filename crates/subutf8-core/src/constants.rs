@@ -41,6 +41,143 @@ pub(crate) const FIRST_OUTPUT_NUMBER: u32 = 1;
 pub(crate) const DROPPED_NAME_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 /// LIMIT-04: the Linux file-name limit.
 pub const MAXIMUM_NAME_BYTES: usize = 255;
+/// NAME-12: what separates a video's name from each part after it.
+pub(crate) const NAME_PART_SEPARATOR: char = LANGUAGE_TAG_SEPARATOR;
+/// NAME-12: the name parts of a forced track and of one for the deaf and hard of hearing.
+pub(crate) const FORCED_NAME_PART: &str = "forced";
+pub(crate) const HEARING_IMPAIRED_NAME_PART: &str = "sdh";
+
+/// VIDEO-01: the videos whose subtitles MKVToolNix reads: Matroska, including files that hold
+/// only subtitles, 3D and WebM; MP4 and QuickTime; MPEG transport streams; Ogg; and AVI.
+pub(crate) const VIDEO_EXTENSIONS: [&str; 15] = [
+    ".mkv", ".mks", ".mk3d", ".webm", ".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".m2ts", ".mts",
+    ".ts", ".ogm", ".ogv", ".avi",
+];
+/// VIDEO-03: the codecs of the text subtitles SubUTF8 reads: SubRip, and those it turns into
+/// SubRip (VIDEO-07). WebM's own WebVTT, `D_WEBVTT/SUBTITLES`, is not here: `mkvextract`
+/// cannot take it out.
+pub(crate) const SUBRIP_CODEC_ID: &str = "S_TEXT/UTF8";
+pub(crate) const ASS_CODEC_ID: &str = "S_TEXT/ASS";
+pub(crate) const SSA_CODEC_ID: &str = "S_TEXT/SSA";
+pub(crate) const WEBVTT_CODEC_ID: &str = "S_TEXT/WEBVTT";
+
+/// VIDEO-07: an ASS or SSA event as `mkvextract` writes it, in the Matroska layout of ten
+/// fields whatever the file's `Format` line says: the start and end are the second and third,
+/// and the text, which may hold commas, is the last.
+pub(crate) const ASS_DIALOGUE_PREFIX: &str = "Dialogue:";
+pub(crate) const ASS_FIELD_COUNT: usize = 10;
+pub(crate) const ASS_START_FIELD: usize = 1;
+pub(crate) const ASS_END_FIELD: usize = 2;
+pub(crate) const ASS_TEXT_FIELD: usize = 9;
+pub(crate) const ASS_FIELD_SEPARATOR: char = ',';
+/// VIDEO-07: ASS clock fields, `0:00:01.50`, with hundredths after the point.
+pub(crate) const ASS_FRACTION_SEPARATOR: char = '.';
+/// VIDEO-07: ASS text: override blocks `{\i1}`, and the escapes for a line break and a space
+/// that does not break.
+pub(crate) const ASS_OVERRIDE_START: char = '{';
+pub(crate) const ASS_OVERRIDE_END: char = '}';
+pub(crate) const ASS_TAG_START: char = '\\';
+pub(crate) const ASS_LINE_BREAKS: [&str; 2] = ["\\N", "\\n"];
+pub(crate) const ASS_HARD_SPACE: &str = "\\h";
+pub(crate) const NO_BREAK_SPACE: char = '\u{a0}';
+/// VIDEO-07: the override tags kept: italic, bold and underline; drawings (`\p1`), which are not
+/// text; and the reset.
+pub(crate) const ASS_ITALIC_TAG: &str = "i";
+pub(crate) const ASS_BOLD_TAG: &str = "b";
+pub(crate) const ASS_UNDERLINE_TAG: &str = "u";
+pub(crate) const ASS_DRAWING_TAG: &str = "p";
+pub(crate) const ASS_RESET_TAG: &str = "r";
+pub(crate) const ASS_ON_VALUE: &str = "1";
+/// VIDEO-07: `\b` also takes a font weight, such as 700; from this one it is bold.
+pub(crate) const ASS_BOLD_WEIGHT: u32 = 600;
+/// VIDEO-07: WebVTT's blocks that are not cues, and its cue text: tags, the ruby text that
+/// is dropped, and the character references kept as characters.
+pub(crate) const WEBVTT_OTHER_BLOCKS: [&str; 4] = ["WEBVTT", "NOTE", "STYLE", "REGION"];
+pub(crate) const WEBVTT_TAG_START: char = '<';
+pub(crate) const WEBVTT_TAG_END: char = '>';
+pub(crate) const WEBVTT_CLOSING_TAG: char = '/';
+pub(crate) const WEBVTT_TAG_NAME_ENDS: [char; 2] = ['.', ' '];
+pub(crate) const WEBVTT_RUBY_TEXT_TAG: &str = "rt";
+pub(crate) const WEBVTT_RUBY_TEXT_END: &str = "</rt>";
+pub(crate) const WEBVTT_REFERENCES: [(&str, &str); 6] = [
+    ("&lt;", "<"),
+    ("&gt;", ">"),
+    ("&nbsp;", "\u{a0}"),
+    ("&lrm;", "\u{200e}"),
+    ("&rlm;", "\u{200f}"),
+    ("&amp;", "&"),
+];
+/// VIDEO-07: the SubRip tags kept from both formats.
+pub(crate) const SUBRIP_ITALIC_TAG: &str = "i";
+pub(crate) const SUBRIP_BOLD_TAG: &str = "b";
+pub(crate) const SUBRIP_UNDERLINE_TAG: &str = "u";
+pub(crate) const KEPT_TAGS: [&str; 3] = [SUBRIP_ITALIC_TAG, SUBRIP_BOLD_TAG, SUBRIP_UNDERLINE_TAG];
+/// VIDEO-08: subtitles made of pictures: Blu-ray's PGS and DVD's VobSub.
+pub(crate) const PGS_CODEC_ID: &str = "S_HDMV/PGS";
+pub(crate) const VOBSUB_CODEC_ID: &str = "S_VOBSUB";
+/// VIDEO-08: PGS segments: `PG`, the time on a 90 kHz clock, the decoding time, the kind and the
+/// size, then that many bytes.
+pub(crate) const PGS_MAGIC: &[u8] = b"PG";
+pub(crate) const PGS_PALETTE_SEGMENT: u8 = 0x14;
+pub(crate) const PGS_OBJECT_SEGMENT: u8 = 0x15;
+pub(crate) const PGS_COMPOSITION_SEGMENT: u8 = 0x16;
+pub(crate) const PGS_END_SEGMENT: u8 = 0x80;
+pub(crate) const PGS_FIRST_FRAGMENT: u8 = 0x80;
+pub(crate) const PGS_COMPOSITION_HEADER_BYTES: usize = 9;
+pub(crate) const PGS_CROPPED_OBJECT: u8 = 0x40;
+pub(crate) const PGS_CROP_BYTES: usize = 8;
+pub(crate) const PGS_PALETTE_ENTRY_BYTES: usize = 5;
+pub(crate) const PGS_LONG_RUN: u8 = 0x40;
+pub(crate) const PGS_COLORED_RUN: u8 = 0x80;
+pub(crate) const PGS_RUN_LENGTH_BITS: u8 = 0x3F;
+pub(crate) const PALETTE_ENTRIES: usize = 256;
+pub(crate) const CLOCK_TICKS_PER_MILLISECOND: u64 = 90;
+/// VIDEO-08: VobSub's index names its 16 colours and, for each subtitle, its time and where its
+/// packets start in the `.sub` file, made of MPEG program stream packs.
+pub(crate) const VOBSUB_PALETTE_KEY: &str = "palette:";
+pub(crate) const VOBSUB_TIMESTAMP_KEY: &str = "timestamp:";
+pub(crate) const VOBSUB_FILE_POSITION_KEY: &str = "filepos:";
+pub(crate) const VOBSUB_COLOURS: usize = 16;
+pub(crate) const VOBSUB_LIST_SEPARATOR: char = ',';
+pub(crate) const HEXADECIMAL: u32 = 16;
+pub(crate) const START_CODE_PREFIX: [u8; 3] = [0, 0, 1];
+pub(crate) const PACK_STREAM: u8 = 0xBA;
+pub(crate) const PRIVATE_STREAM: u8 = 0xBD;
+pub(crate) const PACK_HEADER_REST_BYTES: usize = 10;
+pub(crate) const PACK_STUFFING_BITS: u8 = 0x07;
+/// VIDEO-08: a subpicture's commands, which come with a delay in units of 1024/90000 of a
+/// second; the others are not needed to read its text.
+pub(crate) const SPU_FORCED_START: u8 = 0x00;
+pub(crate) const SPU_START: u8 = 0x01;
+pub(crate) const SPU_STOP: u8 = 0x02;
+pub(crate) const SPU_COLOURS: u8 = 0x03;
+pub(crate) const SPU_ALPHAS: u8 = 0x04;
+pub(crate) const SPU_AREA: u8 = 0x05;
+pub(crate) const SPU_FIELDS: u8 = 0x06;
+pub(crate) const SPU_END: u8 = 0xFF;
+pub(crate) const SPU_DELAY_TICKS: u64 = 1024;
+pub(crate) const MAXIMUM_CONTROL_SEQUENCES: usize = 64;
+/// VIDEO-08: a run's code grows by a nibble while it is below each of these.
+pub(crate) const SPU_RUN_THRESHOLDS: [u16; 3] = [0x4, 0x10, 0x40];
+/// VIDEO-08: DVD pictures are small, so they are doubled for OCR.
+pub(crate) const VOBSUB_SCALE: usize = 2;
+pub(crate) const VOBSUB_ALPHA_STEP: u32 = 17;
+/// VIDEO-08: no subtitle picture is larger than a 4K frame; larger ones are left out.
+pub(crate) const MAXIMUM_PICTURE_PIXELS: usize = 4096 * 2304;
+/// VIDEO-08: how long a last picture shows when its stream gives no end.
+pub(crate) const LAST_PICTURE_MILLISECONDS: u64 = 3_000;
+/// VIDEO-08: OCR reads dark text on white, with a white margin around it.
+pub(crate) const PICTURE_MARGIN: usize = 16;
+pub(crate) const WHITE: u8 = 255;
+pub(crate) const LUMINANCE_WEIGHTS: [u32; 3] = [299, 587, 114];
+pub(crate) const LUMINANCE_SCALE: u32 = 1000;
+/// VIDEO-07: subtitle timings in milliseconds.
+pub(crate) const MILLISECONDS_PER_SECOND: u64 = 1_000;
+pub(crate) const MILLISECONDS_PER_MINUTE: u64 = 60 * MILLISECONDS_PER_SECOND;
+pub(crate) const MILLISECONDS_PER_HOUR: u64 = 60 * MILLISECONDS_PER_MINUTE;
+/// VIDEO-05: ISO 639-2 codes that name no single language: undetermined, several, not coded,
+/// and no language at all.
+pub(crate) const NO_LANGUAGE_CODES: [&str; 4] = ["und", "mul", "mis", "zxx"];
 
 /// LIMIT-03.
 pub const MAXIMUM_LISTED_FILES: usize = 10_000;
@@ -61,6 +198,8 @@ pub(crate) const SUBTAG_SEPARATOR: char = '-';
 pub(crate) const LANGUAGE_SUBTAG_LETTERS: RangeInclusive<usize> = 2..=3;
 /// NAME-05.
 pub(crate) const REGION_SUBTAG_LETTERS: usize = 2;
+/// VIDEO-08: an ISO 639-2 code.
+pub(crate) const THREE_LETTER_CODE_LENGTH: usize = 3;
 /// NAME-05.
 pub(crate) const REGION_SUBTAG_DIGITS: usize = 3;
 

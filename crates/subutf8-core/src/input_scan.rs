@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::constants::HIDDEN_NAME_PREFIX;
-use crate::output_naming::split_srt_name_bytes;
+use crate::output_naming::{is_video_name_bytes, split_srt_name_bytes};
 
 /// SAFE-13: the folders the app may read and write, by real location.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,13 @@ pub struct ListedFile {
     pub relative_folder: PathBuf,
 }
 
+/// VIDEO-01: a chosen file is a subtitle file to list, or a video whose subtitles are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChosenFile {
+    Subtitles(ListedFile),
+    Video(PathBuf),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     /// SAFE-12.
@@ -71,10 +78,13 @@ pub struct Scan {
     pub skipped: Vec<SkippedPath>,
     /// LIMIT-03: the scan stopped because the file list is full.
     pub limit_reached: bool,
+    /// VIDEO-01: videos found, which folder adds never read.
+    pub videos: usize,
 }
 
-/// SAFE-11 to SAFE-13 and NAME-01, for a file chosen directly or opened from the file manager.
-pub fn check_chosen_file(path: &Path, area: &AllowedArea) -> Result<ListedFile, SkipReason> {
+/// SAFE-11 to SAFE-13, NAME-01 and VIDEO-01, for a file chosen directly or opened from the file
+/// manager: an `.srt` file, or a `.mkv` or `.mks` video.
+pub fn check_chosen_file(path: &Path, area: &AllowedArea) -> Result<ChosenFile, SkipReason> {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| SkipReason::Unreadable(error.kind()))?;
     if metadata.file_type().is_symlink() {
@@ -84,17 +94,24 @@ pub fn check_chosen_file(path: &Path, area: &AllowedArea) -> Result<ListedFile, 
         return Err(SkipReason::NotRegularFile);
     }
     let name = path.file_name().ok_or(SkipReason::NotRegularFile)?;
-    check_srt_name(name)?;
+    let is_video = is_video_name_bytes(name.as_bytes());
+    if !is_video {
+        check_srt_name(name)?;
+    }
     let folder = path.parent().ok_or(SkipReason::NotRegularFile)?;
-    let real_folder = area.real_location(folder)?;
-    Ok(ListedFile {
-        path: real_folder.join(name),
+    let real_path = area.real_location(folder)?.join(name);
+    if is_video {
+        return Ok(ChosenFile::Video(real_path));
+    }
+    Ok(ChosenFile::Subtitles(ListedFile {
+        path: real_path,
         relative_folder: PathBuf::new(),
-    })
+    }))
 }
 
 /// SAFE-12 to SAFE-14 and LIMIT-03: lists a folder's `.srt` files in name order, skipping
-/// hidden entries and never entering linked folders. `limit` is the room left in the list.
+/// hidden entries and never entering linked folders, and counts its videos (VIDEO-01). `limit` is
+/// the room left in the list.
 pub fn scan_folder(
     folder: &Path,
     include_subfolders: bool,
@@ -149,6 +166,10 @@ fn visit(
                 limit,
                 scan,
             )?;
+            continue;
+        }
+        if file_type.is_file() && is_video_name_bytes(name.as_bytes()) {
+            scan.videos += 1;
             continue;
         }
         let Err(reason) = check_scanned_file(&name, file_type) else {
@@ -356,6 +377,44 @@ mod tests {
         assert_eq!(paths, [real.join(OsStr::from_bytes(b"Fat\xe3.srt"))]);
         assert!(scan.skipped.is_empty());
         assert!(check_chosen_file(&path, &whole_system()).is_ok());
+    }
+
+    /// VIDEO-01: a video can be chosen, while a folder scan only counts its videos, links not
+    /// included.
+    #[test]
+    fn videos_are_read_when_chosen_and_counted_in_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let names = [
+            "Film.mkv",
+            "Signs.MKS",
+            "a.srt",
+            "clip.mp4",
+            "notes.txt",
+            ".hidden.mkv",
+        ];
+        for name in names {
+            create(&root.path().join(name));
+        }
+        symlink(root.path().join("Film.mkv"), root.path().join("link.mkv")).unwrap();
+        let area = whole_system();
+        let real = fs::canonicalize(root.path()).unwrap();
+        for video in ["Film.mkv", "clip.mp4"] {
+            assert_eq!(
+                check_chosen_file(&root.path().join(video), &area),
+                Ok(ChosenFile::Video(real.join(video)))
+            );
+        }
+        assert!(matches!(
+            check_chosen_file(&root.path().join("a.srt"), &area),
+            Ok(ChosenFile::Subtitles(_))
+        ));
+        assert_eq!(
+            check_chosen_file(&root.path().join("notes.txt"), &area),
+            Err(SkipReason::NotSrt)
+        );
+        let scan = scan_folder(root.path(), false, &area, NO_LIMIT).unwrap();
+        assert_eq!(listed(&scan).len(), 1);
+        assert_eq!(scan.videos, 3);
     }
 
     /// LIMIT-03.

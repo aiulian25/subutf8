@@ -62,7 +62,30 @@ export const REASONS = {
   updateCheckOff: "update-check-off",
   folderAgrees: "folder-agrees",
   folderNotWritable: "folder-not-writable",
+  notSubrip: "not-subrip",
 };
+
+// VIDEO-03: what a video's track holds when SubUTF8 does not read it, by its Matroska codec ID;
+// other IDs are shown as they are.
+export const CODEC_KINDS = {
+  "D_WEBVTT/SUBTITLES": "WebM WebVTT",
+  S_KATE: "Kate",
+  "S_HDMV/TEXTST": "Blu-ray text",
+  "S_HDMV/PGS": "PGS (pictures)",
+  S_VOBSUB: "VobSub (pictures)",
+  S_DVBSUB: "DVB (pictures)",
+};
+
+// VIDEO-07 and VIDEO-08: the formats a track can be converted from, as the app names them, and
+// those whose text was read from pictures.
+export const TRACK_FORMATS = {
+  ass: "ASS",
+  ssa: "SSA",
+  webvtt: "WebVTT",
+  pgs: "PGS pictures",
+  vobsub: "VobSub pictures",
+};
+export const PICTURE_FORMATS = ["pgs", "vobsub"];
 
 export const DESTINATIONS = { besideOriginals: "beside-originals", outputFolder: "output-folder" };
 
@@ -158,7 +181,8 @@ export const REASON_MESSAGES = {
   cancelled: "Cancelled before this file.",
   "unknown-file": "The file is no longer in the list.",
   "conversion-running": "Wait for the conversion to finish.",
-  "too-much-dropped": "Too many dropped files are held in memory. Convert or remove files first.",
+  "too-much-dropped":
+    "Too many dropped files or video subtitles are held in memory. Convert or remove files first.",
   "list-full": "The list is full. Convert or remove files first.",
   "not-offered": "That encoding is not offered.",
   "not-applicable": "The encoding of this file cannot be changed.",
@@ -194,6 +218,17 @@ export const REASON_MESSAGES = {
   "not-authorized": "The update was not installed: the password was not given.",
   "install-failed": "The package manager could not install the update.",
   "replace-failed": "The AppImage could not be replaced.",
+  "mkvtoolnix-missing": "MKVToolNix is not installed, so subtitles inside videos cannot be read.",
+  "not-a-video": "Not a video MKVToolNix can read.",
+  "mkvtoolnix-too-old":
+    "MKVToolNix {system} cannot read the subtitles in MP4 videos; version 75 or newer can.",
+  "tracks-folder-unavailable":
+    "SubUTF8's data folder cannot be written ({system}), so subtitles inside videos cannot be read.",
+  "track-too-large": "A subtitle track is too large: over 16 MiB of text, or 256 MiB of pictures.",
+  "mkvtoolnix-failed": "MKVToolNix could not read this video. {system}",
+  "no-subrip-tracks": "This video has no text subtitles to convert.",
+  "not-subrip": "Not SRT subtitles, which SubUTF8 does not convert.",
+  "ocr-missing": "Tesseract is not installed, so subtitles made of pictures cannot be read.",
 };
 
 export const WARNING_MESSAGES = {
@@ -234,7 +269,23 @@ export const TEXT = {
   repairRefused: "{count} selected files were left as they were. First: {name}: {reason}",
   uploading: "Adding dropped files: {current} of {total}",
   converting: "Converting {finished} of {total}",
+  readingVideo: "Reading subtitles from {name} ({current} of {total})…",
   notSrtDropped: "Not .srt files, so skipped: {count}.",
+  videosNotDropped: "Videos cannot be dropped into the browser; use Browse.",
+  videoInFolders: "1 video in these folders was not read; select it to add its subtitles.",
+  videosInFolders:
+    "{count} videos in these folders were not read; select them to add their subtitles.",
+  otherTrack: "{name}: 1 track is {kinds}, which SubUTF8 does not convert.",
+  otherTracks: "{name}: {count} tracks are {kinds}, which SubUTF8 does not convert.",
+  kindSeparator: ", ",
+  trackProblem: "{name}: {reason}",
+  trackLabel: "Track {id}",
+  trackForced: "forced",
+  trackHearingImpaired: "SDH",
+  trackFrom: "from {format}",
+  readFromPictures:
+    "This text was read from pictures with OCR, which can mistake letters: check it before using it.",
+  trackPartSeparator: " · ",
   dropUnreadable: "The dropped files could not be read. Try again, or use Browse.",
   addSkipped: "{count} could not be added. First: {path}: {reason}",
   limitReached: "The list is full, so some files were not added.",
@@ -268,6 +319,8 @@ export const TEXT = {
   folderLabel: "{name}, folder",
   dropHintBrowser: "Dropped files are written to the output folder.",
   dropHintWindow: "Dropped files and folders are converted where they are.",
+  dropTitleBrowser: "Drop .srt files or folders here",
+  dropTitleWindow: "Drop .srt files, videos or folders here",
   encodingForSelected: "Encoding for the {count} selected files",
   encodingRefused: "{count} selected files kept their encoding. First: {name}: {reason}",
   languageRefused: "{count} selected files kept their language. First: {name}: {reason}",
@@ -276,7 +329,7 @@ export const TEXT = {
   languageFromSettings: "{language}, as in Settings",
   noLanguage: "none",
   useThisFolder: "Use this folder",
-  emptyFolder: "No folders or .srt files here.",
+  emptyFolder: "No folders, .srt files or videos here.",
   truncatedFolder: "Only the first 5,000 entries are shown.",
   homeShortcut: "Home",
   pathEllipsis: "…/",
@@ -445,6 +498,24 @@ export const ROMANIAN_LETTER_OPTIONS = [
 export const NAME_ONLY_LANGUAGES = ["en", "fr", "de", "es", "it", "pt", "pt-BR", "nl"];
 
 export const SRT_EXTENSION = ".srt";
+// VIDEO-01: the videos whose subtitles MKVToolNix reads; the app's list is the same.
+export const VIDEO_EXTENSIONS = [
+  ".mkv",
+  ".mks",
+  ".mk3d",
+  ".webm",
+  ".mp4",
+  ".m4v",
+  ".mov",
+  ".3gp",
+  ".3g2",
+  ".m2ts",
+  ".mts",
+  ".ts",
+  ".ogm",
+  ".ogv",
+  ".avi",
+];
 
 // The desktop window opens the system's file picker for these requests, and hands over what
 // was chosen or dropped onto it through the page's PICKED_CALLBACK; crates/subutf8-window uses

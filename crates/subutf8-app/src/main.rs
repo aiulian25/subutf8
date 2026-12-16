@@ -14,6 +14,7 @@ mod settings;
 #[cfg(test)]
 mod test_support;
 mod update;
+mod videos;
 mod views;
 mod watch;
 

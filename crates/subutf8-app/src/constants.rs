@@ -170,6 +170,95 @@ pub const MAXIMUM_DROPPED_BYTES: usize = 256 * 1024 * 1024;
 /// Keeps one huge folder from producing a huge response in the Browse view.
 pub const BROWSE_MAXIMUM_ENTRIES: usize = 5_000;
 
+/// VIDEO-02: MKVToolNix's programs, looked for next to SubUTF8's own program, then on `PATH`.
+pub const MKVMERGE_PROGRAM: &str = "mkvmerge";
+pub const MKVEXTRACT_PROGRAM: &str = "mkvextract";
+/// VIDEO-02: the whole environment MKVToolNix gets, so variables such as `MKVTOOLNIX_OPTIONS`
+/// cannot add options.
+pub const LOCALE_VARIABLE: &str = "LC_ALL";
+pub const UTF8_LOCALE: &str = "C.UTF-8";
+/// VIDEO-02: messages in English whatever the system's language, so error lines are found.
+pub const INTERFACE_LANGUAGE_OPTION: &str = "--ui-language";
+pub const INTERFACE_LANGUAGE: &str = "en_US";
+pub const IDENTIFY_AS_JSON_OPTION: &str = "-J";
+pub const QUIET_OPTION: &str = "-q";
+pub const TRACKS_MODE: &str = "tracks";
+/// VIDEO-02: the video goes in as standard input, so MKVToolNix never sees its path.
+pub const STANDARD_INPUT_PATH: &str = "/proc/self/fd/0";
+/// VIDEO-02: `mkvextract` takes each track as `<track ID>:<file>`.
+pub const TRACK_FILE_SEPARATOR: char = ':';
+pub const TRACK_FILE_EXTENSION: &str = ".srt";
+/// VIDEO-02: one video's private folder in the data folder, and the files MKVToolNix writes
+/// there besides the tracks.
+pub const TRACKS_FOLDER_PREFIX: &str = ".subutf8-tracks-";
+pub const IDENTIFICATION_FILE_NAME: &str = "identification.json";
+pub const MESSAGES_FILE_NAME: &str = "messages.txt";
+/// VIDEO-06: how often a running program is checked for Cancel and for files past LIMIT-01.
+pub const GUARD_INTERVAL: Duration = Duration::from_millis(100);
+/// VIDEO-06: MKVToolNix's exit codes for success and for success with warnings; 2 is an error.
+pub const SUCCESS_EXIT_CODE: i32 = 0;
+pub const WARNINGS_EXIT_CODE: i32 = 1;
+/// VIDEO-06: how MKVToolNix starts an error message, after any warnings.
+pub const ERROR_LINE_PREFIX: &str = "Error:";
+/// VIDEO-01 and VIDEO-03: how `mkvmerge -J` names Matroska files and subtitle tracks.
+pub const MATROSKA_CONTAINER: &str = "Matroska";
+pub const SUBTITLES_TRACK_TYPE: &str = "subtitles";
+/// VIDEO-01 and VIDEO-02: the other videos, whose text subtitles `mkvmerge` copies into a
+/// Matroska file first. Older versions name MP4 the other way round.
+pub const REMUXED_CONTAINERS: [&str; 5] = [
+    "MP4/QuickTime",
+    "QuickTime/MP4",
+    "MPEG transport stream",
+    "Ogg/OGM",
+    "AVI",
+];
+/// VIDEO-06: MKVToolNix reads MP4's own subtitles, Timed Text, from version 75 on.
+pub const MP4_CONTAINERS: [&str; 2] = ["MP4/QuickTime", "QuickTime/MP4"];
+pub const TIMED_TEXT_MINIMUM_VERSION: u32 = 75;
+/// VIDEO-03: subtitles made of pictures, as `mkvmerge -J` names them in any video, with the
+/// Matroska codec ID the page knows them by. They are never copied.
+pub const PICTURE_SUBTITLE_CODECS: [(&str, &str); 3] = [
+    ("HDMV PGS", "S_HDMV/PGS"),
+    ("VobSub", "S_VOBSUB"),
+    ("DVB subtitles", "S_DVBSUB"),
+];
+/// VIDEO-02: the copy of a video's text subtitles in its private folder, and how it is made.
+pub const REMUXED_FILE_NAME: &str = "subtitles.mks";
+pub const OUTPUT_OPTION: &str = "--output";
+pub const NO_VIDEO_OPTION: &str = "--no-video";
+pub const NO_AUDIO_OPTION: &str = "--no-audio";
+pub const NO_CHAPTERS_OPTION: &str = "--no-chapters";
+pub const NO_GLOBAL_TAGS_OPTION: &str = "--no-global-tags";
+pub const SUBTITLE_TRACKS_OPTION: &str = "--subtitle-tracks";
+pub const TRACK_ID_SEPARATOR: &str = ",";
+/// VIDEO-06: `mkvmerge --version` answers `mkvmerge v65.0.0 ('Too Much') 64-bit`.
+pub const VERSION_OPTION: &str = "--version";
+pub const VERSION_PREFIX: char = 'v';
+pub const VERSION_PART_SEPARATOR: char = '.';
+/// VIDEO-08: Tesseract reads the text of subtitles made of pictures, from a list of greymaps,
+/// as one uniform block of text each, and writes each text followed by a form feed.
+pub const TESSERACT_PROGRAM: &str = "tesseract";
+pub const OCR_LANGUAGE_OPTION: &str = "-l";
+pub const OCR_PAGE_MODE_OPTION: &str = "--psm";
+pub const OCR_PAGE_MODE: &str = "6";
+pub const OCR_TO_STANDARD_OUTPUT: &str = "stdout";
+pub const OCR_LIST_LANGUAGES_OPTION: &str = "--list-langs";
+pub const OCR_THREAD_LIMIT_VARIABLE: &str = "OMP_THREAD_LIMIT";
+pub const OCR_THREAD_LIMIT: &str = "1";
+pub const OCR_FALLBACK_LANGUAGE: &str = "eng";
+pub const OCR_PICTURE_LIST_FILE_NAME: &str = "pictures.txt";
+pub const OCR_TEXT_FILE_NAME: &str = "ocr.txt";
+pub const OCR_PICTURE_EXTENSION: &str = ".pgm";
+pub const OCR_PAGE_SEPARATOR: char = '\u{c}';
+/// VIDEO-08: pictures are read a batch at a time, so the private folder never holds many.
+pub const OCR_BATCH_SIZE: usize = 100;
+/// VIDEO-08: what `mkvextract` writes PGS and VobSub tracks as; VobSub's index goes beside.
+pub const PGS_FILE_EXTENSION: &str = ".sup";
+pub const VOBSUB_FILE_EXTENSION: &str = ".sub";
+pub const VOBSUB_INDEX_EXTENSION: &str = ".idx";
+/// LIMIT-06: a track made of pictures, and anything else in a video's private folder but text.
+pub const MAXIMUM_PICTURE_TRACK_BYTES: u64 = 256 * 1024 * 1024;
+
 /// ACCESS-06.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
     style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; \

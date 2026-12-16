@@ -14,10 +14,11 @@ use crate::constants::{
     CONTAINER_DATA_FOLDER, CONTAINER_MODE, CONTAINER_PORT, DATA_FOLDER_NAME, DATA_FOLDER_VARIABLE,
     DEFAULT_BROWSE_ROOTS, DEFAULT_WATCH_INTERVAL, DESKTOP_ADDRESS, DOWNLOAD_FOLDER_KEY,
     DOWNLOAD_FOLDER_NAME, HOME_PLACEHOLDER, HOME_VARIABLE, MINIMUM_WATCH_INTERVAL, MODE_VARIABLE,
-    OUTPUT_ROOT, ROOT_FOLDER, UPDATE_CHECK_OFF, UPDATE_CHECK_VARIABLE, USER_FOLDERS_FILE,
-    WATCH_INTERVAL_VARIABLE,
+    OUTPUT_ROOT, PATH_VARIABLE, ROOT_FOLDER, UPDATE_CHECK_OFF, UPDATE_CHECK_VARIABLE,
+    USER_FOLDERS_FILE, WATCH_INTERVAL_VARIABLE,
 };
 use crate::folders::list_folder;
+use crate::videos::MkvToolNix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -48,11 +49,14 @@ pub struct Settings {
     pub update_check_allowed: bool,
     /// ACCESS-08: files given on the command line, as the file manager's "Open with" does.
     pub files_to_open: Vec<PathBuf>,
+    /// VIDEO-02: MKVToolNix as found at start; without it, chosen videos are skipped.
+    pub video_tools: Option<MkvToolNix>,
 }
 
 impl Settings {
     /// Reads `SUBUTF8_MODE`, in Docker `SUBUTF8_BROWSE_ROOTS` and `SUBUTF8_ALLOWED_HOSTS`, and
-    /// on both `SUBUTF8_DATA_DIR`, `SUBUTF8_WATCH_INTERVAL` and `SUBUTF8_UPDATE_CHECK`.
+    /// on both `SUBUTF8_DATA_DIR`, `SUBUTF8_WATCH_INTERVAL` and `SUBUTF8_UPDATE_CHECK`. MKVToolNix
+    /// is looked for next to this program, then on `PATH` (VIDEO-02).
     pub fn from_environment(files_to_open: Vec<PathBuf>) -> Result<Self, NoRandomness> {
         let is_container = env::var(MODE_VARIABLE).is_ok_and(|mode| mode == CONTAINER_MODE);
         let mut settings = if is_container {
@@ -69,6 +73,11 @@ impl Settings {
         settings.watch_interval = watch_interval(env::var(WATCH_INTERVAL_VARIABLE).ok().as_deref());
         settings.update_check_allowed =
             env::var(UPDATE_CHECK_VARIABLE).map_or(true, |value| value.trim() != UPDATE_CHECK_OFF);
+        let program = env::current_exe().ok();
+        settings.video_tools = MkvToolNix::find(
+            program.as_deref().and_then(Path::parent),
+            env::var_os(PATH_VARIABLE).as_deref(),
+        );
         Ok(settings)
     }
 }
@@ -88,6 +97,7 @@ fn desktop_settings(files_to_open: Vec<PathBuf>, token: String) -> Settings {
         update_check_allowed: true,
         browse_start: home,
         files_to_open,
+        video_tools: None,
     }
 }
 
@@ -136,6 +146,7 @@ fn container_settings(extra_hosts: &str, extra_roots: &str, output_root: &Path) 
         watch_interval: DEFAULT_WATCH_INTERVAL,
         update_check_allowed: true,
         files_to_open: Vec::new(),
+        video_tools: None,
     }
 }
 

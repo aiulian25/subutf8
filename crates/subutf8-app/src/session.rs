@@ -20,7 +20,7 @@ use subutf8_core::detection::{
     takes_manual_choice,
 };
 use subutf8_core::input_scan::{
-    AllowedArea, ListedFile, Scan, SkippedPath, check_chosen_file, scan_folder,
+    AllowedArea, ChosenFile, ListedFile, SkippedPath, check_chosen_file, scan_folder,
 };
 use subutf8_core::language::{SubtitleLanguage, written_text};
 use subutf8_core::output_naming::{
@@ -34,6 +34,8 @@ use subutf8_core::source_file::{ReadError, read_source};
 
 use crate::clock;
 use crate::constants::{FOLDER_AGREEMENT_MINIMUM_FILES, MAXIMUM_DROPPED_BYTES};
+use crate::history::RecordedOutputs;
+use crate::videos::{ExtractedTrack, LeftOutTrack, MkvToolNix, VideoProblem, read_video};
 
 /// Why a file could not even be read when it was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +52,8 @@ pub struct FileEntry {
     pub origin: Origin,
     pub classification: Result<Classification, ReadProblem>,
     pub detection: Option<Detection>,
-    /// SAFE-18: the name of the file beside it that this one is SubUTF8's output of.
+    /// SAFE-18: the name of the original this one is SubUTF8's output of: a `.srt` beside it, or
+    /// any original the history recorded.
     pub copy_of: Option<String>,
     pub folder_agreement: Option<FolderAgreement>,
     /// ENC-22: how a UTF-8 file was garbled, when it looks garbled.
@@ -162,7 +165,8 @@ impl FileEntry {
         self.detection.is_some() || self.classification.is_ok_and(is_valid_utf8)
     }
 
-    /// Adding a listed file again reads it afresh and makes it ready to convert again.
+    /// Adding a listed file again reads it afresh and makes it ready to convert again; a track
+    /// takes its own language again (UI-16).
     fn refresh(&mut self, prepared: PreparedFile) {
         self.origin = prepared.origin;
         self.classification = prepared.classification;
@@ -171,7 +175,7 @@ impl FileEntry {
         self.folder_agreement = prepared.folder_agreement;
         self.misreading = prepared.misreading;
         self.chosen_reading = None;
-        self.language = None;
+        self.language = own_language(&self.origin);
         self.outcome = None;
     }
 
@@ -219,7 +223,7 @@ impl FileEntry {
             return name;
         }
         match &self.origin {
-            Origin::Disk { path, .. } => path
+            Origin::Disk { path, .. } | Origin::Track { video: path, .. } => path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -228,11 +232,11 @@ impl FileEntry {
     }
 }
 
-/// NAME-11: the name a file is shown and its outputs are named by.
+/// NAME-11: the name a file is shown and its outputs are named by; a track's is its video's.
 fn readable_origin_name(origin: &Origin, reading: Option<Reading>) -> Option<String> {
     let path = match origin {
         Origin::Dropped { name, .. } => return Some(name.clone()),
-        Origin::Disk { path, .. } => path,
+        Origin::Disk { path, .. } | Origin::Track { video: path, .. } => path,
     };
     let name = path.file_name()?;
     match reading {
@@ -438,6 +442,9 @@ pub struct Session {
     pub settings: SessionSettings,
     pub conversion: Option<RunningConversion>,
     next_id: u64,
+    /// VIDEO-06: how many requests are reading videos, and the Cancel they share.
+    video_reads: usize,
+    video_read_cancel: Arc<AtomicBool>,
 }
 
 /// A file read and classified outside the session lock, ready to be listed.
@@ -579,14 +586,31 @@ fn output_of(
     })
 }
 
-pub fn prepare_listed(file: ListedFile, language: Option<&SubtitleLanguage>) -> PreparedFile {
-    prepare(
+/// SAFE-18: a file on disk is also SubUTF8's own output when the history recorded writing it and
+/// it is still exactly as written, whatever its original was, such as a video. An original `.srt`
+/// beside it gives its readable name first (NAME-11).
+pub fn prepare_listed(
+    file: ListedFile,
+    language: Option<&SubtitleLanguage>,
+    recorded: &RecordedOutputs,
+) -> PreparedFile {
+    let recorded_original = recorded.original_of(&file.path).map(file_name_of);
+    let mut prepared = prepare(
         Origin::Disk {
             path: file.path,
             relative_folder: file.relative_folder,
         },
         language,
-    )
+    );
+    prepared.copy_of = prepared.copy_of.or(recorded_original);
+    prepared
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Files and folders chosen in the Browse view or passed by "Open with", ready to be listed.
@@ -595,16 +619,23 @@ pub struct Gathered {
     pub prepared: Vec<PreparedFile>,
     pub skipped: Vec<SkippedPath>,
     pub limit_reached: bool,
+    /// VIDEO-01: chosen videos, whose subtitles `read_videos` reads.
+    pub videos: Vec<PathBuf>,
+    /// VIDEO-01: videos in the added folders, which are only read when chosen.
+    pub videos_in_folders: usize,
 }
 
-/// SAFE-11 to SAFE-14 and LIMIT-03: checks each chosen path, scans chosen folders, and reads
-/// and classifies what is found. `room` is how many more files the list can take.
+/// SAFE-11 to SAFE-14, LIMIT-03 and VIDEO-01: checks each chosen path, scans chosen folders, and
+/// reads and classifies the subtitle files found, knowing SubUTF8's own outputs by `recorded`
+/// (SAFE-18). Chosen videos are set aside to be read. `room` is how many more files the list can
+/// take.
 pub fn gather(
     paths: &[PathBuf],
     include_subfolders: bool,
     area: &AllowedArea,
     room: usize,
     language: Option<&SubtitleLanguage>,
+    recorded: &RecordedOutputs,
 ) -> Gathered {
     let mut listed = Vec::new();
     let mut gathered = Gathered::default();
@@ -614,19 +645,23 @@ pub fn gather(
             gathered.limit_reached = true;
             break;
         }
-        let found = if path.is_dir() {
-            scan_folder(path, include_subfolders, area, room_left)
-        } else {
-            check_chosen_file(path, area).map(|file| Scan {
-                files: vec![file],
-                ..Scan::default()
-            })
-        };
-        match found {
+        if !path.is_dir() {
+            match check_chosen_file(path, area) {
+                Ok(ChosenFile::Subtitles(file)) => listed.push(file),
+                Ok(ChosenFile::Video(video)) => gathered.videos.push(video),
+                Err(reason) => gathered.skipped.push(SkippedPath {
+                    path: path.clone(),
+                    reason,
+                }),
+            }
+            continue;
+        }
+        match scan_folder(path, include_subfolders, area, room_left) {
             Ok(scan) => {
                 listed.extend(scan.files);
                 gathered.skipped.extend(scan.skipped);
                 gathered.limit_reached |= scan.limit_reached;
+                gathered.videos_in_folders += scan.videos;
             }
             Err(reason) => gathered.skipped.push(SkippedPath {
                 path: path.clone(),
@@ -636,7 +671,7 @@ pub fn gather(
     }
     gathered.prepared = listed
         .into_iter()
-        .map(|file| prepare_listed(file, language))
+        .map(|file| prepare_listed(file, language, recorded))
         .collect();
     let files: Vec<(&Origin, Option<Detection>)> = gathered
         .prepared
@@ -648,6 +683,159 @@ pub fn gather(
         file.folder_agreement = agreement;
     }
     gathered
+}
+
+/// VIDEO-02: what reading chosen videos needs: MKVToolNix, the data folder its private folders go
+/// in, and the Cancel that stops it.
+pub struct VideoReading<'reading> {
+    pub tools: Option<&'reading MkvToolNix>,
+    pub data_folder: &'reading Path,
+    pub cancel: &'reading AtomicBool,
+}
+
+/// VIDEO-06: why a chosen video gave no rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoSkip {
+    Unread(VideoProblem),
+    /// VIDEO-03: it holds no SubRip track; the tracks left out say what it has.
+    NoSubRipTrack,
+    /// LIMIT-02: its tracks would not fit in memory.
+    TooMuchInMemory,
+}
+
+/// Chosen videos, read into tracks ready to be listed.
+#[derive(Debug, Default)]
+pub struct ReadVideos {
+    pub prepared: Vec<PreparedFile>,
+    pub skipped: Vec<(PathBuf, VideoSkip)>,
+    /// VIDEO-03: each video's subtitle tracks that are not converted.
+    pub left_out: Vec<(PathBuf, LeftOutTrack)>,
+    pub limit_reached: bool,
+}
+
+/// VIDEO-01 to VIDEO-06: reads each chosen video, in order, and prepares its SubRip tracks as
+/// rows, each detected with its own language, else the saved one (UI-16). Tracks take room in the
+/// list (LIMIT-03) and, being held in memory, count towards LIMIT-02 (`memory_room` bytes left).
+/// Once Cancel is pressed, the videos not yet read are skipped.
+pub fn read_videos(
+    videos: &[PathBuf],
+    room: usize,
+    memory_room: usize,
+    language: Option<&SubtitleLanguage>,
+    reading: &VideoReading<'_>,
+) -> ReadVideos {
+    let mut read = ReadVideos::default();
+    let mut memory_left = memory_room;
+    for video in videos {
+        let room_left = room.saturating_sub(read.prepared.len());
+        if room_left == 0 {
+            read.limit_reached = true;
+            break;
+        }
+        let (left_out, tracks) = read_tracks(video, memory_left, language, reading);
+        read.left_out
+            .extend(left_out.into_iter().map(|track| (video.clone(), track)));
+        let tracks = match tracks {
+            Ok(tracks) => tracks,
+            Err(skip) => {
+                read.skipped.push((video.clone(), skip));
+                continue;
+            }
+        };
+        read.limit_reached |= tracks.len() > room_left;
+        let taken: Vec<ExtractedTrack> = tracks.into_iter().take(room_left).collect();
+        memory_left -= taken.iter().map(|track| track.text.len()).sum::<usize>();
+        let prepared = taken
+            .into_iter()
+            .map(|track| prepare_track(video, track, language));
+        read.prepared.extend(prepared);
+    }
+    read
+}
+
+/// One video's tracks to list, or why there are none, and its tracks that are left out.
+fn read_tracks(
+    video: &Path,
+    memory_left: usize,
+    language: Option<&SubtitleLanguage>,
+    reading: &VideoReading<'_>,
+) -> (Vec<LeftOutTrack>, Result<Vec<ExtractedTrack>, VideoSkip>) {
+    if reading.cancel.load(Ordering::Relaxed) {
+        return (Vec::new(), Err(VideoSkip::Unread(VideoProblem::Cancelled)));
+    }
+    let read = read_video(
+        video,
+        reading.tools,
+        reading.data_folder,
+        language,
+        reading.cancel,
+    );
+    let found = match read {
+        Ok(found) => found,
+        Err(problem) => return (Vec::new(), Err(VideoSkip::Unread(problem))),
+    };
+    let size: usize = found.tracks.iter().map(|track| track.text.len()).sum();
+    let tracks = if found.tracks.is_empty() {
+        Err(nothing_to_convert(&found.left_out))
+    } else if size > memory_left {
+        Err(VideoSkip::TooMuchInMemory)
+    } else {
+        Ok(found.tracks)
+    };
+    (found.left_out, tracks)
+}
+
+/// VIDEO-03 and LIMIT-01: a video without rows has no SubRip track, unless its SubRip tracks
+/// were all too large.
+fn nothing_to_convert(left_out: &[LeftOutTrack]) -> VideoSkip {
+    let has_large_track = left_out
+        .iter()
+        .any(|track| matches!(track, LeftOutTrack::TooLarge { .. }));
+    if has_large_track {
+        return VideoSkip::Unread(VideoProblem::TrackTooLarge);
+    }
+    VideoSkip::NoSubRipTrack
+}
+
+/// VIDEO-04 and VIDEO-05: a track is read like a dropped file, with its own language.
+fn prepare_track(
+    video: &Path,
+    extracted: ExtractedTrack,
+    saved: Option<&SubtitleLanguage>,
+) -> PreparedFile {
+    let language = extracted.track.language.clone().or_else(|| saved.cloned());
+    let origin = Origin::Track {
+        video: video.to_path_buf(),
+        track: extracted.track,
+        bytes: extracted.text,
+    };
+    prepare(origin, language.as_ref())
+}
+
+/// UI-16 and VIDEO-05: a track starts with its own language; other files with none.
+fn own_language(origin: &Origin) -> Option<SubtitleLanguage> {
+    let Origin::Track { track, .. } = origin else {
+        return None;
+    };
+    track.language.clone()
+}
+
+/// SAFE-14: a file on disk is known by its path, and a track by its video and track ID; a
+/// dropped file is always new.
+fn listed_key(origin: &Origin) -> Option<(PathBuf, Option<u32>)> {
+    match origin {
+        Origin::Disk { path, .. } => Some((path.clone(), None)),
+        Origin::Track { video, track, .. } => Some((video.clone(), Some(track.id))),
+        Origin::Dropped { .. } => None,
+    }
+}
+
+/// LIMIT-02: dropped files and videos' tracks are held in memory.
+fn held_in_memory(origin: &Origin) -> usize {
+    match origin {
+        Origin::Dropped { bytes, .. } | Origin::Track { bytes, .. } => bytes.len(),
+        Origin::Disk { .. } => 0,
+    }
 }
 
 /// What detecting a file again found.
@@ -803,10 +991,11 @@ pub fn preview_file(
     }
 }
 
-/// The bytes of a file: read again from disk, or held in memory for a dropped file.
+/// The bytes of a file: read again from disk, or held in memory for a dropped file or a video's
+/// track.
 pub fn origin_bytes(origin: &Origin) -> Result<Vec<u8>, ReadProblem> {
     match origin {
-        Origin::Dropped { bytes, .. } => Ok(bytes.to_vec()),
+        Origin::Dropped { bytes, .. } | Origin::Track { bytes, .. } => Ok(bytes.to_vec()),
         Origin::Disk { path, .. } => read_file(path),
     }
 }
@@ -814,12 +1003,18 @@ pub fn origin_bytes(origin: &Origin) -> Result<Vec<u8>, ReadProblem> {
 /// A file on disk, read as sources are: never through a link, never a special file, and within
 /// LIMIT-01.
 pub fn read_file(path: &Path) -> Result<Vec<u8>, ReadProblem> {
-    read_source(path).map_err(|error| match error {
-        ReadError::Unreadable(error) => ReadProblem::Unreadable(error.kind()),
-        ReadError::TooLarge { .. } => ReadProblem::TooLarge,
-        ReadError::NotRegularFile => ReadProblem::NotRegularFile,
-        ReadError::SymbolicLink => ReadProblem::SymbolicLink,
-    })
+    read_source(path).map_err(ReadProblem::from)
+}
+
+impl From<ReadError> for ReadProblem {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Unreadable(error) => Self::Unreadable(error.kind()),
+            ReadError::TooLarge { .. } => Self::TooLarge,
+            ReadError::NotRegularFile => Self::NotRegularFile,
+            ReadError::SymbolicLink => Self::SymbolicLink,
+        }
+    }
 }
 
 impl Session {
@@ -829,6 +1024,8 @@ impl Session {
             settings,
             conversion: None,
             next_id: 1,
+            video_reads: 0,
+            video_read_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -836,25 +1033,34 @@ impl Session {
         MAXIMUM_LISTED_FILES.saturating_sub(self.files.len())
     }
 
+    /// LIMIT-02: how many more bytes of dropped files and videos' tracks the list can hold.
+    pub fn memory_room(&self) -> usize {
+        MAXIMUM_DROPPED_BYTES.saturating_sub(self.held_bytes())
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| held_in_memory(&file.origin))
+            .sum()
+    }
+
     /// Lists prepared files; a file already in the list appears once (SAFE-14) and is read
     /// afresh, so it can be converted again. Files taking part in a running conversion are
-    /// left alone. Returns how many files were listed or refreshed.
+    /// left alone. A track takes its own language (UI-16), and nothing new goes past LIMIT-02.
+    /// Returns how many files were listed or refreshed.
     pub fn add(&mut self, prepared: Vec<PreparedFile>) -> usize {
-        let mut positions: HashMap<PathBuf, usize> = self
+        let mut positions: HashMap<(PathBuf, Option<u32>), usize> = self
             .files
             .iter()
             .enumerate()
-            .filter_map(|(position, file)| match &file.origin {
-                Origin::Disk { path, .. } => Some((path.clone(), position)),
-                Origin::Dropped { .. } => None,
-            })
+            .filter_map(|(position, file)| Some((listed_key(&file.origin)?, position)))
             .collect();
+        let mut held = self.held_bytes();
         let mut added = 0;
         for file in prepared {
-            let listed_position = match &file.origin {
-                Origin::Disk { path, .. } => positions.get(path).copied(),
-                Origin::Dropped { .. } => None,
-            };
+            let key = listed_key(&file.origin);
+            let listed_position = key.as_ref().and_then(|key| positions.get(key).copied());
             if let Some(position) = listed_position {
                 if self.conversion.is_none() {
                     self.files[position].refresh(file);
@@ -862,14 +1068,17 @@ impl Session {
                 }
                 continue;
             }
-            if self.room_left() == 0 {
+            let size = held_in_memory(&file.origin);
+            if self.room_left() == 0 || held + size > MAXIMUM_DROPPED_BYTES {
                 continue;
             }
-            if let Origin::Disk { path, .. } = &file.origin {
-                positions.insert(path.clone(), self.files.len());
+            held += size;
+            if let Some(key) = key {
+                positions.insert(key, self.files.len());
             }
             self.files.push(FileEntry {
                 id: self.next_id,
+                language: own_language(&file.origin),
                 origin: file.origin,
                 classification: file.classification,
                 detection: file.detection,
@@ -877,7 +1086,6 @@ impl Session {
                 folder_agreement: file.folder_agreement,
                 misreading: file.misreading,
                 chosen_reading: None,
-                language: None,
                 outcome: None,
             });
             self.next_id += 1;
@@ -886,31 +1094,39 @@ impl Session {
         added
     }
 
-    /// LIMIT-01 and LIMIT-02: dropped files live in memory, so their total is capped.
+    /// LIMIT-01 and LIMIT-02: dropped files and videos' tracks live in memory, so their total is
+    /// capped.
     pub fn check_dropped_room(&self, size: usize) -> Result<(), SessionProblem> {
         if self.room_left() == 0 {
             return Err(SessionProblem::ListFull);
         }
-        let held: usize = self
-            .files
-            .iter()
-            .map(|file| match &file.origin {
-                Origin::Dropped { bytes, .. } => bytes.len(),
-                Origin::Disk { .. } => 0,
-            })
-            .sum();
-        let is_too_large = size as u64 > MAXIMUM_FILE_BYTES || held + size > MAXIMUM_DROPPED_BYTES;
+        let is_too_large =
+            size as u64 > MAXIMUM_FILE_BYTES || self.held_bytes() + size > MAXIMUM_DROPPED_BYTES;
         if is_too_large {
             return Err(SessionProblem::TooMuchDropped);
         }
         Ok(())
     }
 
+    /// VIDEO-06: a request starts reading videos. Cancel stops every read that is running; the
+    /// first read after them starts afresh.
+    pub fn start_video_read(&mut self) -> Arc<AtomicBool> {
+        if self.video_reads == 0 {
+            self.video_read_cancel.store(false, Ordering::Relaxed);
+        }
+        self.video_reads += 1;
+        Arc::clone(&self.video_read_cancel)
+    }
+
+    pub fn finish_video_read(&mut self) {
+        self.video_reads = self.video_reads.saturating_sub(1);
+    }
+
     pub fn listed_paths(&self) -> HashSet<PathBuf> {
         self.files
             .iter()
             .filter_map(|file| match &file.origin {
-                Origin::Disk { path, .. } => Some(path.clone()),
+                Origin::Disk { path, .. } | Origin::Track { video: path, .. } => Some(path.clone()),
                 Origin::Dropped { .. } => None,
             })
             .collect()
@@ -1051,7 +1267,10 @@ impl Session {
         self.settings.destination == Destination::OutputFolder || has_pending_dropped
     }
 
-    pub fn cancel_conversion(&self) {
+    /// UI-06 and VIDEO-06: Cancel stops the conversion after the current file, and every video
+    /// being read at once.
+    pub fn cancel(&self) {
+        self.video_read_cancel.store(true, Ordering::Relaxed);
         if let Some(conversion) = &self.conversion {
             conversion.cancel.store(true, Ordering::Relaxed);
         }
@@ -1115,6 +1334,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{installed_tools, mux_video};
     use encoding_rs::{UTF_16LE, WINDOWS_1250};
     use std::ffi::OsStr;
     use std::path::Path;
@@ -1122,6 +1342,7 @@ mod tests {
     use subutf8_core::decoding::MisreadVia;
     use subutf8_core::language::with_romanian_comma_letters;
     use subutf8_core::report::{FailureCause, SkipCause};
+    use subutf8_core::video_track::{SubtitleTrack, TrackFormat};
 
     const FIXTURES: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1248,7 +1469,14 @@ mod tests {
         )
         .unwrap();
         let area = AllowedArea::new([folder.path().to_path_buf()]);
-        let gathered = gather(&[folder.path().to_path_buf()], false, &area, 100, None);
+        let gathered = gather(
+            &[folder.path().to_path_buf()],
+            false,
+            &area,
+            100,
+            None,
+            &RecordedOutputs::default(),
+        );
         let mut session = session();
         session.add(gathered.prepared);
         for name in ["Film1.srt", "Film2.srt"] {
@@ -1344,7 +1572,14 @@ mod tests {
             fs::write(folder.path().join(name), text).unwrap();
         }
         let area = AllowedArea::new([folder.path().to_path_buf()]);
-        let gathered = gather(&[folder.path().to_path_buf()], false, &area, 100, None);
+        let gathered = gather(
+            &[folder.path().to_path_buf()],
+            false,
+            &area,
+            100,
+            None,
+            &RecordedOutputs::default(),
+        );
         let mut session = session();
         session.add(gathered.prepared);
         let statuses: HashMap<String, FileStatus> = session
@@ -1387,7 +1622,14 @@ mod tests {
         .concat();
         fs::write(folder.path().join("Film.ro.srt"), comma_output).unwrap();
         let area = AllowedArea::new([folder.path().to_path_buf()]);
-        let gathered = gather(&[folder.path().to_path_buf()], false, &area, 100, None);
+        let gathered = gather(
+            &[folder.path().to_path_buf()],
+            false,
+            &area,
+            100,
+            None,
+            &RecordedOutputs::default(),
+        );
         let mut session = session();
         session.add(gathered.prepared);
         assert_eq!(
@@ -1429,6 +1671,108 @@ mod tests {
         );
     }
 
+    fn track_origin(video: &str, id: u32, tag: Option<&str>) -> Origin {
+        let track = SubtitleTrack {
+            id,
+            language: tag.map(|tag| SubtitleLanguage::parse(tag).unwrap()),
+            name: None,
+            forced: false,
+            hearing_impaired: false,
+            format: TrackFormat::SubRip,
+        };
+        let bytes = fs::read(Path::new(FIXTURES).join("utf8-romanian.srt")).unwrap();
+        Origin::Track {
+            video: PathBuf::from(video),
+            track,
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    /// SAFE-14, UI-16, VIDEO-05 and LIMIT-02: a track is known by its video and its ID, starts
+    /// with its own language and takes it back when its video is added again, and is held in
+    /// memory.
+    #[test]
+    fn tracks_are_known_by_their_video_and_id() {
+        let mut session = session();
+        let origins = [
+            track_origin("/media/Film.mkv", 1, Some("ro")),
+            track_origin("/media/Film.mkv", 2, None),
+            track_origin("/media/Other.mkv", 1, Some("ro")),
+        ];
+        let prepared = origins
+            .iter()
+            .map(|origin| prepare(origin.clone(), None))
+            .collect();
+        assert_eq!(session.add(prepared), 3);
+        let languages: Vec<Option<&str>> = session
+            .files
+            .iter()
+            .map(|file| file.language.as_ref().map(SubtitleLanguage::tag))
+            .collect();
+        assert_eq!(languages, [Some("ro"), None, Some("ro")]);
+        let first = session.files[0].id;
+        let english = SubtitleLanguage::parse("en").ok();
+        session.set_file_language(first, english).unwrap();
+        assert_eq!(session.add(vec![prepare(origins[0].clone(), None)]), 1);
+        assert_eq!(session.files.len(), 3);
+        assert_eq!(
+            session.files[0].language,
+            SubtitleLanguage::parse("ro").ok()
+        );
+        let held: usize = origins.iter().map(held_in_memory).sum();
+        assert_eq!(session.memory_room(), MAXIMUM_DROPPED_BYTES - held);
+    }
+
+    /// VIDEO-06: Cancel reaches every video being read, which is then skipped without asking
+    /// MKVToolNix, and the next read starts afresh.
+    #[test]
+    fn cancel_stops_reading_videos() {
+        let mut session = session();
+        let cancel = session.start_video_read();
+        session.cancel();
+        assert!(cancel.load(Ordering::Relaxed));
+        let data = tempfile::tempdir().unwrap();
+        let reading = VideoReading {
+            tools: None,
+            data_folder: data.path(),
+            cancel: &cancel,
+        };
+        let video = PathBuf::from("/media/Film.mkv");
+        let read = read_videos(std::slice::from_ref(&video), 10, 10, None, &reading);
+        let cancelled = VideoSkip::Unread(VideoProblem::Cancelled);
+        assert_eq!(read.skipped, [(video, cancelled)]);
+        session.finish_video_read();
+        assert!(!session.start_video_read().load(Ordering::Relaxed));
+    }
+
+    /// LIMIT-02 and LIMIT-03: a video's tracks take room in the list, and must fit in memory.
+    #[test]
+    fn tracks_take_room_and_memory() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = folder.path().join("Film.mkv");
+        let source = Path::new(FIXTURES).join("utf8-romanian.srt");
+        mux_video(
+            &video,
+            &[("--language 0:ro", &source), ("--language 0:en", &source)],
+        );
+        let tools = installed_tools();
+        let cancel = AtomicBool::new(false);
+        let reading = VideoReading {
+            tools: Some(&tools),
+            data_folder: folder.path(),
+            cancel: &cancel,
+        };
+        let videos = [video.clone()];
+        let roomy = read_videos(&videos, 10, MAXIMUM_DROPPED_BYTES, None, &reading);
+        assert_eq!(roomy.prepared.len(), 2);
+        let one_row = read_videos(&videos, 1, MAXIMUM_DROPPED_BYTES, None, &reading);
+        assert_eq!(one_row.prepared.len(), 1);
+        assert!(one_row.limit_reached);
+        let no_memory = read_videos(&videos, 10, 10, None, &reading);
+        assert_eq!(no_memory.skipped, [(video, VideoSkip::TooMuchInMemory)]);
+        assert!(no_memory.prepared.is_empty());
+    }
+
     /// Copies fixtures into a folder under the given names, then adds the whole folder.
     fn folder_session(folder: &Path, files: &[(&str, &str)]) -> Session {
         for (name, fixture) in files {
@@ -1439,7 +1783,14 @@ mod tests {
             .unwrap();
         }
         let area = AllowedArea::new([folder.to_path_buf()]);
-        let gathered = gather(&[folder.to_path_buf()], false, &area, 100, None);
+        let gathered = gather(
+            &[folder.to_path_buf()],
+            false,
+            &area,
+            100,
+            None,
+            &RecordedOutputs::default(),
+        );
         let mut session = session();
         session.add(gathered.prepared);
         session

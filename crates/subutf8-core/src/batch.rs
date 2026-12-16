@@ -11,11 +11,14 @@ use crate::constants::{
 };
 use crate::decoding::{Reading, convert_reading};
 use crate::language::{SubtitleLanguage, written_text};
-use crate::output_naming::{Placement, candidate_names, check_name_length, readable_name};
+use crate::output_naming::{
+    Placement, candidate_names, check_name_length, readable_name, track_candidate_names,
+};
 use crate::report::{FailureCause, Outcome, SkipCause};
 use crate::safe_write::{WriteError, WriteMode, output_permissions, write_verified};
 use crate::source_file::{ReadError, read_source};
 use crate::srt_structure::check_structure;
+use crate::video_track::SubtitleTrack;
 
 /// SAFE-02: where browsed files go. Dropped files always go to the output folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,14 @@ pub enum Origin {
     },
     /// A dropped file, held in memory only (SAFE-15).
     Dropped { name: String, bytes: Arc<[u8]> },
+    /// VIDEO-04: a SubRip track of a video, its text held in memory like a dropped file's.
+    /// Videos are only read when chosen (VIDEO-01), so in an output folder their tracks go
+    /// straight into it (NAME-08).
+    Track {
+        video: PathBuf,
+        track: SubtitleTrack,
+        bytes: Arc<[u8]>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +146,7 @@ fn plan_destinations(
 ) -> Vec<Result<PlannedWrite, Outcome>> {
     let mut taken = HashSet::new();
     let mut writable_folders = HashMap::new();
+    let mut named_tracks = HashMap::new();
     jobs.iter()
         .map(|job| {
             let Some((folder, name, placement)) = destination_parts(job, settings) else {
@@ -146,39 +158,41 @@ fn plan_destinations(
             if !is_writable {
                 return Err(Outcome::Skipped(SkipCause::FolderNotWritable));
             }
-            let language = job.language.as_ref();
-            let planned = choose_name(
-                &folder,
-                &name,
-                language,
-                placement,
-                settings,
-                listed_paths,
-                &taken,
-            )?;
+            let candidates = candidate_paths(job, &folder, &name, placement, &mut named_tracks)?;
+            let planned = choose_name(candidates, settings, listed_paths, &taken)?;
             taken.insert(planned.destination.clone());
             Ok(planned)
         })
         .collect()
 }
 
-/// NAME-11: outputs are named after the original's readable name; None when there is none.
+/// NAME-11: outputs are named after the original's readable name, and a track's after its
+/// video's; None when there is none.
 fn destination_parts(
     job: &ConversionJob,
     settings: &BatchSettings,
 ) -> Option<(PathBuf, String, Placement)> {
     let parts = match &job.origin {
-        Origin::Disk { path, .. } if settings.destination == Destination::BesideOriginals => (
-            path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            readable_name(path.file_name()?, job.reading.encoding())?,
-            Placement::BesideOriginal,
-        ),
+        Origin::Disk { path, .. } | Origin::Track { video: path, .. }
+            if settings.destination == Destination::BesideOriginals =>
+        {
+            (
+                path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                readable_name(path.file_name()?, job.reading.encoding())?,
+                Placement::BesideOriginal,
+            )
+        }
         Origin::Disk {
             path,
             relative_folder,
         } => (
             settings.output_folder().join(relative_folder),
             readable_name(path.file_name()?, job.reading.encoding())?,
+            Placement::OutputFolder,
+        ),
+        Origin::Track { video, .. } => (
+            settings.output_folder(),
+            readable_name(video.file_name()?, job.reading.encoding())?,
             Placement::OutputFolder,
         ),
         Origin::Dropped { name, .. } => (
@@ -209,20 +223,41 @@ pub fn folder_is_writable(folder: &Path) -> bool {
         .is_ok()
 }
 
-/// SAFE-04 and SAFE-05: an earlier file in the list keeps a name, and later ones are
-/// treated as if it already existed. `language` is the job's own (NAME-02).
-fn choose_name(
-    folder: &Path,
-    original_name: &str,
-    language: Option<&SubtitleLanguage>,
+/// The destinations to try for one job, in order, with its own language (NAME-02): a file's by
+/// NAME-02 to NAME-04 and NAME-06, a track's by NAME-12. Tracks of one video that would share a
+/// name pass over one name for each earlier such track in the list, so they never skip each
+/// other.
+fn candidate_paths<'job>(
+    job: &'job ConversionJob,
+    folder: &'job Path,
+    name: &'job str,
     placement: Placement,
+    named_tracks: &mut HashMap<(PathBuf, PathBuf), usize>,
+) -> Result<Box<dyn Iterator<Item = PathBuf> + 'job>, Outcome> {
+    let language = job.language.as_ref();
+    let Origin::Track { video, track, .. } = &job.origin else {
+        let names = candidate_names(name, language, placement)
+            .map_err(|_| Outcome::Failed(FailureCause::NameTooLong))?;
+        return Ok(Box::new(names.map(|name| folder.join(name))));
+    };
+    let mut paths = track_candidate_names(name, language, track)
+        .map(|name| folder.join(name))
+        .peekable();
+    let plain = paths.peek().cloned().unwrap_or_default();
+    let earlier_tracks = named_tracks.entry((video.clone(), plain)).or_default();
+    let passed_over = *earlier_tracks;
+    *earlier_tracks += 1;
+    Ok(Box::new(paths.skip(passed_over)))
+}
+
+/// SAFE-04 and SAFE-05: an earlier file in the list keeps a name, and later ones are
+/// treated as if it already existed.
+fn choose_name(
+    mut candidates: impl Iterator<Item = PathBuf>,
     settings: &BatchSettings,
     listed_paths: &HashSet<PathBuf>,
     taken: &HashSet<PathBuf>,
 ) -> Result<PlannedWrite, Outcome> {
-    let mut candidates = candidate_names(original_name, language, placement)
-        .map_err(|_| Outcome::Failed(FailureCause::NameTooLong))?
-        .map(|name| folder.join(name));
     let first = candidates.next().unwrap_or_default();
     check_length(&first)?;
     let is_free = |path: &PathBuf| !taken.contains(path) && fs::symlink_metadata(path).is_err();
@@ -309,6 +344,13 @@ fn convert_and_write(
 fn read_origin(origin: &Origin) -> Result<(Vec<u8>, Option<fs::Metadata>), Outcome> {
     match origin {
         Origin::Dropped { bytes, .. } => Ok((bytes.to_vec(), None)),
+        Origin::Track { video, bytes, .. } => {
+            // SAFE-09: a track's original is its video, unless that is no longer a plain file.
+            let video_metadata = fs::symlink_metadata(video)
+                .ok()
+                .filter(fs::Metadata::is_file);
+            Ok((bytes.to_vec(), video_metadata))
+        }
         Origin::Disk { path, .. } => {
             let bytes = read_source(path).map_err(read_error_outcome)?;
             Ok((bytes, fs::metadata(path).ok()))
@@ -342,6 +384,7 @@ mod tests {
     use crate::detection::{Detection, detect};
     use crate::report::Summary;
     use crate::test_fixtures::{expected, source, source_path};
+    use crate::video_track::TrackFormat;
     use encoding_rs::{Encoding, ISO_8859_2, UTF_8, WINDOWS_1250};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -383,6 +426,39 @@ mod tests {
 
     fn language(tag: &str) -> Option<SubtitleLanguage> {
         Some(SubtitleLanguage::parse(tag).unwrap())
+    }
+
+    /// A stand-in video: the Matroska signature, then bytes the batch must leave as they are.
+    const VIDEO_BYTES: &[u8] = b"\x1a\x45\xdf\xa3 stand-in for a video";
+
+    fn video_in(folder: &Path) -> PathBuf {
+        let video = folder.join("Film.mkv");
+        fs::write(&video, VIDEO_BYTES).unwrap();
+        video
+    }
+
+    fn track(id: u32) -> SubtitleTrack {
+        SubtitleTrack {
+            id,
+            language: None,
+            name: None,
+            forced: false,
+            hearing_impaired: false,
+            format: TrackFormat::SubRip,
+        }
+    }
+
+    /// A track as a correctly muxed video gives it: the fixture's text in UTF-8.
+    fn track_job(video: &Path, track: SubtitleTrack, tag: &str) -> ConversionJob {
+        ConversionJob {
+            origin: Origin::Track {
+                video: video.to_path_buf(),
+                track,
+                bytes: Arc::from(expected("windows-1250-romanian").as_bytes()),
+            },
+            reading: Reading::Whole(UTF_8),
+            language: language(tag),
+        }
     }
 
     fn run(jobs: &[ConversionJob], settings: &BatchSettings) -> Vec<Outcome> {
@@ -712,5 +788,103 @@ mod tests {
             expected_output("windows-1250-romanian")
         );
         assert_eq!(fs::read(&legacy).unwrap(), source("windows-1250-romanian"));
+    }
+
+    /// VIDEO-04, NAME-12, SAFE-01 and SAFE-09: a track's output goes beside its video, takes the
+    /// video's permissions, and leaves the video as it was.
+    #[test]
+    fn track_is_written_beside_its_untouched_video() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = video_in(folder.path());
+        fs::set_permissions(&video, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut beside = settings(folder.path(), CollisionPolicy::Skip);
+        beside.destination = Destination::BesideOriginals;
+        let outcomes = run(&[track_job(&video, track(2), "ro")], &beside);
+        let output = folder.path().join("Film.ro.srt");
+        assert!(
+            matches!(&outcomes[0], Outcome::Converted { output: written, .. } if *written == output)
+        );
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            expected_output("windows-1250-romanian")
+        );
+        let mode = fs::metadata(&output).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(fs::read(&video).unwrap(), VIDEO_BYTES);
+        assert_eq!(output_names(folder.path()), ["Film.mkv", "Film.ro.srt"]);
+    }
+
+    /// NAME-12, SAFE-04 and SAFE-05: a second track with the same name takes the next number,
+    /// whatever the collision setting; converted again, each track finds its own output, and
+    /// Rename numbers before the extension.
+    #[test]
+    fn tracks_of_one_video_never_skip_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = video_in(folder.path());
+        let forced = SubtitleTrack {
+            forced: true,
+            ..track(3)
+        };
+        let jobs = [
+            track_job(&video, track(1), "ro"),
+            track_job(&video, track(2), "ro"),
+            track_job(&video, forced, "ro"),
+        ];
+        let mut beside = settings(folder.path(), CollisionPolicy::Skip);
+        beside.destination = Destination::BesideOriginals;
+        let first = run(&jobs, &beside);
+        assert!(
+            first
+                .iter()
+                .all(|outcome| matches!(outcome, Outcome::Converted { .. }))
+        );
+        assert_eq!(
+            output_names(folder.path()),
+            [
+                "Film.mkv",
+                "Film.ro.1.srt",
+                "Film.ro.forced.srt",
+                "Film.ro.srt"
+            ]
+        );
+        let again = run(&jobs, &beside);
+        assert_eq!(again, vec![Outcome::Skipped(SkipCause::AlreadyExists); 3]);
+        beside.collision_policy = CollisionPolicy::Rename;
+        run(&jobs[..2], &beside);
+        assert_eq!(
+            output_names(folder.path()),
+            [
+                "Film.mkv",
+                "Film.ro.1.srt",
+                "Film.ro.2.srt",
+                "Film.ro.3.srt",
+                "Film.ro.forced.srt",
+                "Film.ro.srt"
+            ]
+        );
+    }
+
+    /// NAME-08, NAME-10 and NAME-12: in the output folder, a track goes straight into it, or into
+    /// the day's folder, and nothing is written beside the video.
+    #[test]
+    fn tracks_go_straight_into_the_output_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = video_in(folder.path());
+        let hearing_impaired = SubtitleTrack {
+            hearing_impaired: true,
+            ..track(4)
+        };
+        let job = track_job(&video, hearing_impaired, "en");
+        let output = tempfile::tempdir().unwrap();
+        run(
+            std::slice::from_ref(&job),
+            &settings(output.path(), CollisionPolicy::Skip),
+        );
+        assert_eq!(output_names(output.path()), ["Film.en.sdh.srt"]);
+        let mut by_day = settings(output.path(), CollisionPolicy::Skip);
+        by_day.day_folder = Some(DayFolder::new(2026, 12, 15));
+        run(&[job], &by_day);
+        assert!(output.path().join("2026-12-15/Film.en.sdh.srt").is_file());
+        assert_eq!(output_names(folder.path()), ["Film.mkv"]);
     }
 }

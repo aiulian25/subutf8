@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use subutf8_core::constants::HIDDEN_NAME_PREFIX;
 use subutf8_core::input_scan::{AllowedArea, SkipReason};
-use subutf8_core::output_naming::split_srt_name_bytes;
+use subutf8_core::output_naming::{is_video_name_bytes, split_srt_name_bytes};
 
 use crate::constants::BROWSE_MAXIMUM_ENTRIES;
 
@@ -15,16 +15,17 @@ pub struct Listing {
     pub path: PathBuf,
     pub parent: Option<PathBuf>,
     pub folders: Vec<String>,
+    /// `.srt` files, and the videos whose subtitles are read once chosen (VIDEO-01).
     pub files: Vec<String>,
-    /// NAME-11: `.srt` files whose names are not UTF-8, which are read with the file.
+    /// NAME-11: such files whose names are not UTF-8, which are read with the file.
     pub raw_files: Vec<OsString>,
     pub is_truncated: bool,
 }
 
-/// SAFE-12 to SAFE-14 for the Browse view: the folder's real location must be inside the
-/// allowed area. Linked folders are listed, and their real location is checked when opened;
-/// linked files are not, because they are never read. Folders whose names are not UTF-8 are
-/// left out (NAME-11).
+/// SAFE-12 to SAFE-14 and VIDEO-01 for the Browse view: the folder's real location must be
+/// inside the allowed area. Linked folders are listed, and their real location is checked when
+/// opened; linked files are not, because they are never read. Folders whose names are not UTF-8
+/// are left out (NAME-11).
 pub fn list_folder(path: &Path, area: &AllowedArea) -> Result<Listing, SkipReason> {
     let real = area.real_location(path)?;
     if !real.is_dir() {
@@ -40,12 +41,14 @@ pub fn list_folder(path: &Path, area: &AllowedArea) -> Result<Listing, SkipReaso
             continue;
         }
         let is_folder = entry.path().is_dir();
-        let is_srt_file = entry.file_type().is_ok_and(|file_type| file_type.is_file())
-            && split_srt_name_bytes(name.as_bytes()).is_some();
+        let is_listed_name =
+            split_srt_name_bytes(name.as_bytes()).is_some() || is_video_name_bytes(name.as_bytes());
+        let is_listed_file =
+            entry.file_type().is_ok_and(|file_type| file_type.is_file()) && is_listed_name;
         match name.into_string() {
             Ok(name) if is_folder => folders.push(name),
-            Ok(name) if is_srt_file => files.push(name),
-            Err(name) if is_srt_file => raw_files.push(name),
+            Ok(name) if is_listed_file => files.push(name),
+            Err(name) if is_listed_file => raw_files.push(name),
             _ => {}
         }
     }
@@ -76,13 +79,21 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
 
+    /// VIDEO-01: videos are listed with the `.srt` files.
     #[test]
     fn listing_shows_folders_and_srt_files_only() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("Show");
         fs::create_dir_all(folder.join("season 2")).unwrap();
         fs::create_dir_all(folder.join(".hidden")).unwrap();
-        for name in ["b.srt", "A.SRT", "notes.txt", ".c.srt"] {
+        for name in [
+            "b.srt",
+            "A.SRT",
+            "notes.txt",
+            ".c.srt",
+            "Film.mkv",
+            "clip.mp4",
+        ] {
             fs::write(folder.join(name), "1\n").unwrap();
         }
         symlink(folder.join("b.srt"), folder.join("link.srt")).unwrap();
@@ -92,7 +103,7 @@ mod tests {
         let area = AllowedArea::new([root.path().to_path_buf()]);
         let listing = list_folder(&folder, &area).unwrap();
         assert_eq!(listing.folders, ["season 2"]);
-        assert_eq!(listing.files, ["A.SRT", "b.srt"]);
+        assert_eq!(listing.files, ["A.SRT", "b.srt", "clip.mp4", "Film.mkv"]);
         assert_eq!(listing.raw_files, [legacy_file]);
         assert_eq!(listing.parent, Some(fs::canonicalize(root.path()).unwrap()));
         let top = list_folder(root.path(), &area).unwrap();

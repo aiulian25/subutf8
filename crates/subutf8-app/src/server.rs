@@ -34,6 +34,7 @@ use crate::launcher::Interface;
 use crate::session::Session;
 use crate::settings::{Mode, Settings};
 use crate::update::{Package, UpdateState, detect_package};
+use crate::videos::remove_leftovers;
 use crate::watch::{WatchLog, watch_loop};
 
 /// Shared by every request. Each lock is held only for quick changes, and never while
@@ -238,6 +239,7 @@ pub async fn run(mut settings: Settings) -> io::Result<()> {
     let package = tokio::task::spawn_blocking(move || detect_package(mode))
         .await
         .unwrap_or(Package::Other);
+    remove_leftovers(&settings.data_folder);
     let state = AppState::new(settings, interface.clone(), Arc::clone(&shutdown), package);
     if !files_to_open.is_empty() {
         let _ = api::add_paths(&state, files_to_open, false).await;
@@ -259,7 +261,7 @@ pub async fn run(mut settings: Settings) -> io::Result<()> {
     let served = axum::serve(listener, router(state.clone()))
         .with_graceful_shutdown(wait_for_shutdown(shutdown.subscribe()))
         .await;
-    state.session().cancel_conversion();
+    state.session().cancel();
     if state.settings.mode == Mode::Desktop {
         instance::remove(port);
     }

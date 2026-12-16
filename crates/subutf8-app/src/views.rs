@@ -1,6 +1,6 @@
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use encoding_rs::Encoding;
@@ -12,6 +12,7 @@ use subutf8_core::detection::{Candidate, ManualChoiceRefusal, ReviewReason};
 use subutf8_core::input_scan::{SkipReason, SkippedPath};
 use subutf8_core::report::{FailureCause, Outcome, SkipCause};
 use subutf8_core::srt_structure::StructureWarning;
+use subutf8_core::video_track::TrackFormat;
 
 use crate::constants::SINGLE_WARNING_COUNT;
 use crate::defaults::{Defaults, DefaultsStore, StoreProblem};
@@ -19,11 +20,12 @@ use crate::folders::Listing;
 use crate::history::HistoryRecord;
 use crate::json_path::encode_hex;
 use crate::session::{
-    FileEntry, FilePreview, FileStatus, Gathered, PreviewProblem, ReadProblem, Refusal,
-    ReviewCause, Session,
+    FileEntry, FilePreview, FileStatus, Gathered, PreviewProblem, ReadProblem, ReadVideos, Refusal,
+    ReviewCause, Session, VideoSkip,
 };
 use crate::settings::{Mode, Settings};
 use crate::update::{Package, Step, UpdateProblem, UpdateState};
+use crate::videos::{LeftOutTrack, VideoProblem};
 use crate::watch::{WatchLog, WatchResult};
 
 /// UI-02.
@@ -110,6 +112,15 @@ pub enum Reason {
     NotAuthorized,
     InstallFailed,
     ReplaceFailed,
+    MkvtoolnixMissing,
+    NotAVideo,
+    MkvtoolnixTooOld,
+    OcrMissing,
+    TracksFolderUnavailable,
+    TrackTooLarge,
+    MkvtoolnixFailed,
+    NoSubripTracks,
+    NotSubrip,
 }
 
 /// A reason with the details that make it actionable: where a file stops decoding, the
@@ -223,6 +234,45 @@ pub struct FileView {
     is_pending: bool,
     /// UI-16: the file's own subtitle language only; the saved one is in the defaults.
     language: Option<String>,
+    /// VIDEO-03: which track of its video the row is, when it is one.
+    track: Option<TrackView>,
+}
+
+/// VIDEO-03: a track as its row shows it, under its video's name: "Track 2 · Română · forced".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackView {
+    id: u32,
+    name: Option<String>,
+    forced: bool,
+    hearing_impaired: bool,
+    /// VIDEO-07: the format a track was converted from, when it was not SubRip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<ConvertedFormat>,
+}
+
+/// VIDEO-07: the formats a track can be converted from, as the page names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConvertedFormat {
+    Ass,
+    Ssa,
+    Webvtt,
+    Pgs,
+    Vobsub,
+}
+
+impl ConvertedFormat {
+    fn of(format: TrackFormat) -> Option<Self> {
+        match format {
+            TrackFormat::SubRip => None,
+            TrackFormat::Ass => Some(Self::Ass),
+            TrackFormat::Ssa => Some(Self::Ssa),
+            TrackFormat::WebVtt => Some(Self::Webvtt),
+            TrackFormat::Pgs => Some(Self::Pgs),
+            TrackFormat::VobSub => Some(Self::Vobsub),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +401,8 @@ pub struct HistoryEntryView {
     encoding: String,
     language: Option<String>,
     watched: bool,
+    /// VIDEO-03: the video's track the subtitle came from.
+    track: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -384,6 +436,20 @@ pub struct AddedView {
     added: usize,
     skipped: Vec<SkippedView>,
     limit_reached: bool,
+    /// VIDEO-01: videos in the added folders, which are read only when chosen.
+    videos_in_folders: usize,
+    /// VIDEO-03: tracks of the chosen videos that are not converted.
+    left_out_tracks: Vec<LeftOutTrackView>,
+}
+
+/// VIDEO-03: a video's track that is not converted, and why; `codec` names what a track that is
+/// not SubRip holds, such as `S_TEXT/ASS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftOutTrackView {
+    video: String,
+    track: u32,
+    codec: Option<String>,
+    reason: Reason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -620,6 +686,7 @@ pub fn history_view(records: Vec<HistoryRecord>) -> Vec<HistoryEntryView> {
             encoding: record.encoding,
             language: record.language,
             watched: record.watched,
+            track: record.track,
         })
         .collect()
 }
@@ -657,7 +724,7 @@ impl Description {
 fn file_view(file: &FileEntry) -> FileView {
     let description = describe(file.status());
     let folder = match &file.origin {
-        Origin::Disk { path, .. } => path.parent().map(text_of),
+        Origin::Disk { path, .. } | Origin::Track { video: path, .. } => path.parent().map(text_of),
         Origin::Dropped { .. } => None,
     };
     let reading = file.current_reading();
@@ -682,7 +749,21 @@ fn file_view(file: &FileEntry) -> FileView {
             .language
             .as_ref()
             .map(|language| language.tag().to_owned()),
+        track: track_view(&file.origin),
     }
+}
+
+fn track_view(origin: &Origin) -> Option<TrackView> {
+    let Origin::Track { track, .. } = origin else {
+        return None;
+    };
+    Some(TrackView {
+        id: track.id,
+        name: track.name.clone(),
+        forced: track.forced,
+        hearing_impaired: track.hearing_impaired,
+        from: ConvertedFormat::of(track.format),
+    })
 }
 
 fn describe(status: FileStatus<'_>) -> Description {
@@ -937,11 +1018,68 @@ pub fn added_view(added: usize, skipped: Vec<SkippedPath>, limit_reached: bool) 
             })
             .collect(),
         limit_reached,
+        videos_in_folders: 0,
+        left_out_tracks: Vec::new(),
     }
 }
 
-pub fn gathered_view(added: usize, gathered: Gathered) -> AddedView {
-    added_view(added, gathered.skipped, gathered.limit_reached)
+/// VIDEO-01, VIDEO-03 and VIDEO-06: besides the files, the chosen videos that gave no rows,
+/// their tracks left out, and the videos in folders that were not read.
+pub fn gathered_view(added: usize, gathered: Gathered, read: ReadVideos) -> AddedView {
+    let limit_reached = gathered.limit_reached || read.limit_reached;
+    let mut view = added_view(added, gathered.skipped, limit_reached);
+    view.skipped
+        .extend(read.skipped.into_iter().map(|(video, skip)| SkippedView {
+            path: text_of(&video),
+            problem: video_skip_problem(skip),
+        }));
+    view.videos_in_folders = gathered.videos_in_folders;
+    view.left_out_tracks = read.left_out.into_iter().map(left_out_view).collect();
+    view
+}
+
+/// VIDEO-06: why a chosen video gave no rows.
+fn video_skip_problem(skip: VideoSkip) -> Problem {
+    match skip {
+        VideoSkip::Unread(problem) => video_problem(problem),
+        VideoSkip::NoSubRipTrack => Problem::of(Reason::NoSubripTracks),
+        VideoSkip::TooMuchInMemory => Problem::of(Reason::TooMuchDropped),
+    }
+}
+
+fn video_problem(problem: VideoProblem) -> Problem {
+    match problem {
+        VideoProblem::NoMkvToolNix => Problem::of(Reason::MkvtoolnixMissing),
+        VideoProblem::Unreadable(problem) => read_problem_description(problem).1,
+        VideoProblem::DataFolderNotWritable(kind) => {
+            Problem::system(Reason::TracksFolderUnavailable, kind)
+        }
+        VideoProblem::NotAVideo => Problem::of(Reason::NotAVideo),
+        VideoProblem::MkvToolNixTooOld(version) => Problem {
+            system_reason: Some(version),
+            ..Problem::of(Reason::MkvtoolnixTooOld)
+        },
+        VideoProblem::TrackTooLarge => Problem::of(Reason::TrackTooLarge),
+        VideoProblem::Failed(first_error) => Problem {
+            system_reason: first_error,
+            ..Problem::of(Reason::MkvtoolnixFailed)
+        },
+        VideoProblem::Cancelled => Problem::of(Reason::Cancelled),
+    }
+}
+
+fn left_out_view((video, track): (PathBuf, LeftOutTrack)) -> LeftOutTrackView {
+    let (track, codec, reason) = match track {
+        LeftOutTrack::NotSubRip { id, codec_id } => (id, Some(codec_id), Reason::NotSubrip),
+        LeftOutTrack::TooLarge { id } => (id, None, Reason::TrackTooLarge),
+        LeftOutTrack::NoOcr { id, codec_id } => (id, Some(codec_id), Reason::OcrMissing),
+    };
+    LeftOutTrackView {
+        video: text_of(&video),
+        track,
+        codec,
+        reason,
+    }
 }
 
 pub fn preview_view(encoding: Option<&'static Encoding>, preview: FilePreview) -> PreviewView {

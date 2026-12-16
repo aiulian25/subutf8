@@ -20,6 +20,17 @@ pub enum ReadError {
 
 /// Reads a subtitle file whole, refusing symbolic links, special files and files over LIMIT-01.
 pub fn read_source(path: &Path) -> Result<Vec<u8>, ReadError> {
+    let file = open_source(path)?;
+    let size = file.metadata().map_err(ReadError::Unreadable)?.len();
+    if size > MAXIMUM_FILE_BYTES {
+        return Err(ReadError::TooLarge { size });
+    }
+    read_up_to_limit(file)
+}
+
+/// SAFE-11 and SAFE-12: opens a file for reading only when it is a regular file reached without
+/// a symbolic link. Unlike `read_source`, it sets no size limit, as for a video (VIDEO-02).
+pub fn open_source(path: &Path) -> Result<File, ReadError> {
     let link_metadata = fs::symlink_metadata(path).map_err(ReadError::Unreadable)?;
     if link_metadata.file_type().is_symlink() {
         return Err(ReadError::SymbolicLink);
@@ -32,12 +43,7 @@ pub fn read_source(path: &Path) -> Result<Vec<u8>, ReadError> {
     if !metadata.is_file() {
         return Err(ReadError::NotRegularFile);
     }
-    if metadata.len() > MAXIMUM_FILE_BYTES {
-        return Err(ReadError::TooLarge {
-            size: metadata.len(),
-        });
-    }
-    read_up_to_limit(file)
+    Ok(file)
 }
 
 // Another program could swap the file between the checks above and the open, so the

@@ -5,6 +5,7 @@ import {
   DOWNLOAD_ADDRESS_LIFETIME_MILLISECONDS,
   MODES,
   PATH_SEPARATOR,
+  PICTURE_FORMATS,
   PLACEHOLDER_PATTERN,
   SHORT_PATH_PARTS,
   REASONS,
@@ -12,6 +13,8 @@ import {
   STATUSES,
   STATUS_LABELS,
   TEXT,
+  TRACK_FORMATS,
+  VIDEO_EXTENSIONS,
   WARNING_MESSAGES,
 } from "./constants.js";
 
@@ -25,6 +28,7 @@ export const elements = {
   addFilesButton: document.getElementById("add-files-button"),
   addFolderButton: document.getElementById("add-folder-button"),
   dropZone: document.getElementById("drop-zone"),
+  dropTitle: document.getElementById("drop-title"),
   dropHint: document.getElementById("drop-hint"),
   browseButton: document.getElementById("browse-button"),
   clearButton: document.getElementById("clear-button"),
@@ -100,6 +104,25 @@ export function fileName(path) {
   return path.split(PATH_SEPARATOR).pop();
 }
 
+// VIDEO-01: a video by its name, in any letter case.
+export function isVideoName(name) {
+  const lowerCaseName = name.toLowerCase();
+  return VIDEO_EXTENSIONS.some((extension) => lowerCaseName.endsWith(extension));
+}
+
+// VIDEO-03 and VIDEO-07: which track of its video a row is, as "Track 2 · Română · forced", and
+// the format it was converted from.
+function trackText(track) {
+  const parts = [
+    fill(TEXT.trackLabel, { id: track.id }),
+    track.name,
+    track.forced ? TEXT.trackForced : "",
+    track.hearingImpaired ? TEXT.trackHearingImpaired : "",
+    track.from ? fill(TEXT.trackFrom, { format: TRACK_FORMATS[track.from] }) : "",
+  ];
+  return parts.filter(Boolean).join(TEXT.trackPartSeparator);
+}
+
 // UI-17: saves a file the page fetched, under the given name, from an address that lives only
 // in this page.
 export function saveFile(blob, name) {
@@ -156,10 +179,12 @@ export function showListMessage(message) {
 }
 
 // UI-11: in the app's own window, closing the window quits, so Quit shows only in a browser.
-// Files dropped onto the window keep their folders; a browser only hands over their contents.
-// The window opens the system's file picker; a browser uses the app's own Browse view.
+// Files dropped onto the window keep their folders; a browser only hands over their contents,
+// which is why only the window takes videos (VIDEO-01). The window opens the system's file
+// picker; a browser uses the app's own Browse view.
 export function renderMode(mode, windowOpen, hasNativePicker) {
   elements.quitButton.hidden = mode !== MODES.desktop || windowOpen;
+  elements.dropTitle.textContent = hasNativePicker ? TEXT.dropTitleWindow : TEXT.dropTitleBrowser;
   elements.dropHint.textContent = windowOpen ? TEXT.dropHintWindow : TEXT.dropHintBrowser;
   elements.addFilesButton.hidden = !hasNativePicker;
   elements.addFolderButton.hidden = !hasNativePicker;
@@ -183,6 +208,9 @@ function fileRow(file, isSelected, isFocused, isBusy) {
     name.append(create("span", "language-badge", file.language));
   }
   nameCell.append(name);
+  if (file.track) {
+    nameCell.append(create("div", "file-track", trackText(file.track)));
+  }
   if (file.folder) {
     nameCell.append(pathLabel("file-folder", file.folder));
   }
@@ -266,11 +294,12 @@ function countBy(files) {
 }
 
 // UI-05 to UI-07: Convert includes Ready files and those skipped or failed before.
+// VIDEO-06: while chosen videos are read, the bar says which one, and Convert and Clear wait.
 // UI-17: `canDownload` is false in the desktop window, which cannot save downloads.
-export function renderProgress(files, conversion, canDownload) {
+export function renderProgress(files, conversion, videoRead, canDownload) {
   const counts = countBy(files);
   const pendingCount = files.filter((file) => file.isPending).length;
-  const isBusy = conversion !== null;
+  const isBusy = conversion !== null || videoRead !== null;
   const convertedCount = counts.get(STATUSES.converted) ?? 0;
   elements.progress.hidden = !isBusy;
   elements.cancelButton.hidden = !isBusy;
@@ -278,10 +307,12 @@ export function renderProgress(files, conversion, canDownload) {
   elements.downloadAllButton.textContent = fill(TEXT.downloadAll, { count: convertedCount });
   elements.convertButton.disabled = isBusy || pendingCount === 0;
   elements.clearButton.disabled = isBusy || files.length === 0;
-  if (isBusy) {
-    elements.progress.max = Math.max(conversion.total, 1);
-    elements.progress.value = conversion.finished;
-    elements.summary.textContent = fill(TEXT.converting, conversion);
+  if (videoRead) {
+    showProgress(videoRead.current - 1, videoRead.total, fill(TEXT.readingVideo, videoRead));
+    return;
+  }
+  if (conversion) {
+    showProgress(conversion.finished, conversion.total, fill(TEXT.converting, conversion));
     return;
   }
   const parts = [
@@ -294,6 +325,12 @@ export function renderProgress(files, conversion, canDownload) {
     .filter(([status]) => counts.has(status))
     .map(([status, template]) => fill(template, { count: counts.get(status) }));
   elements.summary.textContent = parts.join(TEXT.summarySeparator);
+}
+
+function showProgress(done, total, text) {
+  elements.progress.max = Math.max(total, 1);
+  elements.progress.value = done;
+  elements.summary.textContent = text;
 }
 
 // UI-18: browsed files skipped because their folder is read-only can go to the output folder;
@@ -325,6 +362,13 @@ export function renderEmptyPreview(message) {
 // whether a converted file can be downloaded (UI-17).
 export function renderPreview(file, preview, choice) {
   const parts = [create("p", "preview-title", file.name)];
+  if (file.track) {
+    parts.push(create("p", "muted", trackText(file.track)));
+  }
+  // VIDEO-08: OCR's text is a reading, so the preview says to check it.
+  if (PICTURE_FORMATS.includes(file.track?.from)) {
+    parts.push(create("p", "ocr-note", TEXT.readFromPictures));
+  }
 
   const statusLine = create("p");
   statusLine.append(statusBadge(file.status));
@@ -605,7 +649,7 @@ export function renderBrowse(listing, mode, selection, shortcuts, message, filte
 }
 
 function browseEntry(name, path, isFolder) {
-  const item = create("li", isFolder ? "browse-entry browse-folder" : "browse-entry browse-file");
+  const item = create("li", `browse-entry ${browseKind(name, isFolder)}`);
   item.setAttribute("role", "option");
   item.dataset.key = path;
   item.append(create("span", "browse-name", name));
@@ -614,6 +658,14 @@ function browseEntry(name, path, isFolder) {
   }
   browseRows.set(path, item);
   return item;
+}
+
+// VIDEO-01: videos show their own icon, and are selected and added like any file.
+function browseKind(name, isFolder) {
+  if (isFolder) {
+    return "browse-folder";
+  }
+  return isVideoName(name) ? "browse-video" : "browse-file";
 }
 
 // Selection changes only touch the rows' state, so large folders stay quick.
