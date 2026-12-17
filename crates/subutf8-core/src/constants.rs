@@ -243,3 +243,60 @@ pub(crate) const UTF16_MINIMUM_NUL_PERCENT: usize = 20;
 pub(crate) const UTF16_MINIMUM_SAME_PARITY_PERCENT: usize = 90;
 /// ENC-08.
 pub(crate) const MIXED_UTF8_MINIMUM_VALID_PERCENT: usize = 50;
+
+/// VIDEO-09: the Matroska elements a video's index is read through, by their EBML IDs.
+pub(crate) const EBML_HEADER_ID: u32 = 0x1A45_DFA3;
+pub(crate) const SEGMENT_ID: u32 = 0x1853_8067;
+pub(crate) const SEEK_HEAD_ID: u32 = 0x114D_9B74;
+pub(crate) const SEEK_ID: u32 = 0x4DBB;
+pub(crate) const SEEK_TARGET_ID: u32 = 0x53AB;
+pub(crate) const SEEK_POSITION_ID: u32 = 0x53AC;
+pub(crate) const INFO_ID: u32 = 0x1549_A966;
+pub(crate) const TRACKS_ID: u32 = 0x1654_AE6B;
+pub(crate) const TRACK_ENTRY_ID: u32 = 0xAE;
+pub(crate) const TRACK_NUMBER_ID: u32 = 0xD7;
+pub(crate) const TRACK_UNIQUE_ID_ID: u32 = 0x73C5;
+pub(crate) const TAGS_ID: u32 = 0x1254_C367;
+pub(crate) const TAG_ID: u32 = 0x7373;
+pub(crate) const TARGETS_ID: u32 = 0x63C0;
+pub(crate) const TAG_TRACK_UNIQUE_ID_ID: u32 = 0x63C5;
+pub(crate) const SIMPLE_TAG_ID: u32 = 0x67C8;
+pub(crate) const TAG_NAME_ID: u32 = 0x45A3;
+pub(crate) const TAG_STRING_ID: u32 = 0x4487;
+pub(crate) const CUES_ID: u32 = 0x1C53_BB6B;
+pub(crate) const CUE_POINT_ID: u32 = 0xBB;
+pub(crate) const CUE_TRACK_POSITIONS_ID: u32 = 0xB7;
+pub(crate) const CUE_TRACK_ID: u32 = 0xF7;
+pub(crate) const CUE_CLUSTER_POSITION_ID: u32 = 0xF1;
+pub(crate) const CUE_RELATIVE_POSITION_ID: u32 = 0xF0;
+pub(crate) const CLUSTER_ID: u32 = 0x1F43_B675;
+pub(crate) const CLUSTER_TIMESTAMP_ID: u32 = 0xE7;
+pub(crate) const CHECKSUM_ID: u32 = 0xBF;
+pub(crate) const BLOCK_GROUP_ID: u32 = 0xA0;
+pub(crate) const BLOCK_ID: u32 = 0xA1;
+pub(crate) const SIMPLE_BLOCK_ID: u32 = 0xA3;
+/// VIDEO-09: the elements the index route needs, which the SeekHead must place.
+pub(crate) const INDEX_ROUTE_ELEMENTS: [u32; 4] = [INFO_ID, TRACKS_ID, TAGS_ID, CUES_ID];
+/// VIDEO-09: the statistics tag `mkvmerge` writes with each track's number of blocks.
+pub(crate) const FRAME_COUNT_TAG: &str = "NUMBER_OF_FRAMES";
+/// VIDEO-09: EBML strings may be padded with these.
+pub(crate) const STRING_PADDING: char = '\0';
+/// VIDEO-09: an EBML ID takes up to 4 bytes, and a size or a number up to 8, each byte of a size
+/// giving 7 bits to its value.
+pub(crate) const MAXIMUM_ID_BYTES: usize = 4;
+pub(crate) const MAXIMUM_NUMBER_BYTES: usize = 8;
+pub(crate) const ELEMENT_HEADER_BYTES: usize = MAXIMUM_ID_BYTES + MAXIMUM_NUMBER_BYTES;
+pub(crate) const SIZE_VALUE_BITS_PER_BYTE: u32 = 7;
+/// VIDEO-09: the small file's sizes take all 8 bytes, the first holding only the length marker.
+pub(crate) const LONGEST_SIZE_MARKER: u8 = 0x01;
+/// VIDEO-09: how much is read at once: the file's start, a cluster's start, and a block before
+/// its size is known. Blocks of one cluster closer than the gap are read together, up to the
+/// longest read.
+pub(crate) const FILE_START_READ_BYTES: usize = 4096;
+pub(crate) const CLUSTER_START_READ_BYTES: usize = 64;
+pub(crate) const BLOCK_START_READ_BYTES: u64 = 4096;
+pub(crate) const MERGED_READ_GAP_BYTES: u64 = 64 * 1024;
+pub(crate) const LONGEST_MERGED_READ_BYTES: u64 = MEBIBYTE;
+/// VIDEO-09: past these, the video is read whole instead.
+pub(crate) const MAXIMUM_INDEX_ELEMENT_BYTES: usize = (32 * MEBIBYTE) as usize;
+pub(crate) const MAXIMUM_INDEXED_BLOCKS: usize = 500_000;
