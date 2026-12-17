@@ -62,7 +62,7 @@ RUN alpine-notices.sh /runtime/installed /notices
 FROM scratch
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="SubUTF8" \
-      org.opencontainers.image.description="Convert subtitle text to UTF-8 safely" \
+      org.opencontainers.image.description="Convert subtitles to UTF-8 and extract them from videos" \
       org.opencontainers.image.source="https://github.com/aiulian25/subutf8" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="$VERSION"
