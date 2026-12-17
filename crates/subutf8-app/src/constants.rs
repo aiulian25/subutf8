@@ -258,6 +258,18 @@ pub const VOBSUB_FILE_EXTENSION: &str = ".sub";
 pub const VOBSUB_INDEX_EXTENSION: &str = ".idx";
 /// LIMIT-06: a track made of pictures, and anything else in a video's private folder but text.
 pub const MAXIMUM_PICTURE_TRACK_BYTES: u64 = 256 * 1024 * 1024;
+/// VIDEO-09: the small file of a video's subtitle blocks, read through its index, in its private
+/// folder; it is not text, so LIMIT-06 holds it.
+pub const SUBTITLES_ONLY_FILE_NAME: &str = "subtitles-only.mks";
+/// VIDEO-06: how much of a video has been read, in percent; 100 once its tracks are out.
+pub const STARTING_PERCENT: u8 = 0;
+pub const LAST_RUNNING_PERCENT: u8 = 99;
+pub const FINISHED_PERCENT: u8 = 100;
+/// VIDEO-06: a running program's input and output counters, whose `rchar:` line is how many
+/// bytes it has read.
+pub const PROCESS_FOLDER: &str = "/proc";
+pub const PROCESS_INPUT_OUTPUT_FILE_NAME: &str = "io";
+pub const READ_CHARACTERS_PREFIX: &str = "rchar:";
 
 /// ACCESS-06.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
@@ -276,6 +288,9 @@ pub const LANGUAGES_ROUTE: &str = "/languages";
 pub const BROWSE_ROUTE: &str = "/browse";
 pub const ADD_ROUTE: &str = "/add";
 pub const OPEN_ROUTE: &str = "/open";
+/// VIDEO-10: list chosen videos' tracks, and take the videos opened with SubUTF8.
+pub const VIDEO_TRACKS_ROUTE: &str = "/videos/tracks";
+pub const TAKE_VIDEOS_ROUTE: &str = "/videos/take";
 pub const UPLOAD_ROUTE: &str = "/upload";
 pub const PREVIEW_ROUTE: &str = "/files/{id}/preview";
 pub const CANDIDATES_ROUTE: &str = "/files/{id}/candidates";

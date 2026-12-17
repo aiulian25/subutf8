@@ -10,18 +10,20 @@ use subutf8_core::classification::Classification;
 use subutf8_core::decoding::{ConversionFailure, ConversionWarning, Location, Reading};
 use subutf8_core::detection::{Candidate, ManualChoiceRefusal, ReviewReason};
 use subutf8_core::input_scan::{SkipReason, SkippedPath};
+use subutf8_core::language::SubtitleLanguage;
+use subutf8_core::output_naming::track_candidate_names;
 use subutf8_core::report::{FailureCause, Outcome, SkipCause};
 use subutf8_core::srt_structure::StructureWarning;
-use subutf8_core::video_track::TrackFormat;
+use subutf8_core::video_track::{SubtitleTrack, TrackFormat};
 
 use crate::constants::SINGLE_WARNING_COUNT;
 use crate::defaults::{Defaults, DefaultsStore, StoreProblem};
 use crate::folders::Listing;
 use crate::history::HistoryRecord;
-use crate::json_path::encode_hex;
+use crate::json_path::{JsonPath, encode_hex};
 use crate::session::{
     FileEntry, FilePreview, FileStatus, Gathered, PreviewProblem, ReadProblem, ReadVideos, Refusal,
-    ReviewCause, Session, VideoSkip,
+    ReviewCause, Session, VideoListing, VideoSkip,
 };
 use crate::settings::{Mode, Settings};
 use crate::update::{Package, Step, UpdateProblem, UpdateState};
@@ -238,7 +240,8 @@ pub struct FileView {
     track: Option<TrackView>,
 }
 
-/// VIDEO-03: a track as its row shows it, under its video's name: "Track 2 · Română · forced".
+/// VIDEO-03: a track as its row shows it, under its video's name: "Subtitle track 2 · Română ·
+/// forced".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackView {
@@ -249,6 +252,95 @@ pub struct TrackView {
     /// VIDEO-07: the format a track was converted from, when it was not SubRip.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<ConvertedFormat>,
+    /// UI-20: the name Convert tries first for it, by NAME-12, such as `Film.ro.forced.srt`.
+    planned_output: String,
+}
+
+/// VIDEO-10: chosen videos' tracks, for the page to ask which to take out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VideoTracksView {
+    videos: Vec<VideoChoiceView>,
+}
+
+/// VIDEO-10: one video's tracks to choose from, or why it has none to offer. Its path goes back
+/// with the choice, by its bytes when it is not UTF-8 (NAME-11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoChoiceView {
+    path: JsonPath,
+    tracks: Vec<TrackChoiceView>,
+    left_out_tracks: Vec<LeftOutTrackView>,
+    problem: Option<Problem>,
+}
+
+/// VIDEO-10: a track as the choice names it: "Subtitle track 2 · Română · forced", and its
+/// language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackChoiceView {
+    id: u32,
+    language: Option<String>,
+    name: Option<String>,
+    forced: bool,
+    hearing_impaired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<ConvertedFormat>,
+}
+
+/// ACCESS-08 and VIDEO-10: the videos a page took to ask about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TakenVideosView {
+    paths: Vec<JsonPath>,
+}
+
+pub fn taken_videos_view(paths: &[PathBuf]) -> TakenVideosView {
+    TakenVideosView {
+        paths: paths.iter().map(|path| JsonPath::of(path)).collect(),
+    }
+}
+
+pub fn video_tracks_view(listed: Vec<(PathBuf, VideoListing)>) -> VideoTracksView {
+    VideoTracksView {
+        videos: listed.into_iter().map(video_choice_view).collect(),
+    }
+}
+
+fn video_choice_view((video, listing): (PathBuf, VideoListing)) -> VideoChoiceView {
+    let path = JsonPath::of(&video);
+    let empty = |problem| VideoChoiceView {
+        path: path.clone(),
+        tracks: Vec::new(),
+        left_out_tracks: Vec::new(),
+        problem: Some(problem),
+    };
+    match listing {
+        VideoListing::Skipped(reason) => empty(skip_reason_problem(reason)),
+        VideoListing::Unread(problem) => empty(video_problem(problem)),
+        VideoListing::Tracks(list) => VideoChoiceView {
+            path: path.clone(),
+            tracks: list.tracks.iter().map(track_choice_view).collect(),
+            left_out_tracks: list
+                .left_out
+                .into_iter()
+                .map(|track| left_out_view((video.clone(), track)))
+                .collect(),
+            problem: None,
+        },
+    }
+}
+
+fn track_choice_view(track: &SubtitleTrack) -> TrackChoiceView {
+    TrackChoiceView {
+        id: track.id,
+        language: track
+            .language
+            .as_ref()
+            .map(|language| language.tag().to_owned()),
+        name: track.name.clone(),
+        forced: track.forced,
+        hearing_impaired: track.hearing_impaired,
+        from: ConvertedFormat::of(track.format),
+    }
 }
 
 /// VIDEO-07: the formats a track can be converted from, as the page names them.
@@ -310,6 +402,10 @@ pub struct StateView {
     version: &'static str,
     files: Vec<FileView>,
     conversion: Option<ProgressView>,
+    /// VIDEO-06: how much of the video being read has been read, in percent, while one is.
+    video_read_percent: Option<u8>,
+    /// ACCESS-08 and VIDEO-10: videos opened with SubUTF8 that wait for a choice of tracks.
+    videos_to_choose: usize,
     browse_start: String,
     /// The folders the app may use; in Docker, the mounted ones (TARGET-02).
     roots: Vec<String>,
@@ -434,6 +530,9 @@ pub struct SkippedView {
 #[serde(rename_all = "camelCase")]
 pub struct AddedView {
     added: usize,
+    /// UI-21: the rows listed or read afresh, in their order, so the page can show them and
+    /// place the rest of the same addition below them.
+    ids: Vec<u64>,
     skipped: Vec<SkippedView>,
     limit_reached: bool,
     /// VIDEO-01: videos in the added folders, which are read only when chosen.
@@ -538,11 +637,17 @@ pub fn state_view(settings: &Settings, session: &Session, extras: StateExtras) -
     StateView {
         mode,
         version: env!("CARGO_PKG_VERSION"),
-        files: session.files.iter().map(file_view).collect(),
+        files: session
+            .files
+            .iter()
+            .map(|file| file_view(file, session.settings.language.as_ref()))
+            .collect(),
         conversion: session.conversion.as_ref().map(|conversion| ProgressView {
             finished: conversion.finished,
             total: conversion.total,
         }),
+        video_read_percent: session.video_read_percent(),
+        videos_to_choose: session.videos_to_choose(),
         browse_start: text_of(&settings.browse_start),
         roots: settings
             .allowed_area
@@ -721,7 +826,9 @@ impl Description {
     }
 }
 
-fn file_view(file: &FileEntry) -> FileView {
+/// A listed file as the page shows it; a track's planned name takes the saved language when the
+/// track has none of its own (UI-16).
+fn file_view(file: &FileEntry, saved_language: Option<&SubtitleLanguage>) -> FileView {
     let description = describe(file.status());
     let folder = match &file.origin {
         Origin::Disk { path, .. } | Origin::Track { video: path, .. } => path.parent().map(text_of),
@@ -749,20 +856,25 @@ fn file_view(file: &FileEntry) -> FileView {
             .language
             .as_ref()
             .map(|language| language.tag().to_owned()),
-        track: track_view(&file.origin),
+        track: track_view(file, saved_language),
     }
 }
 
-fn track_view(origin: &Origin) -> Option<TrackView> {
-    let Origin::Track { track, .. } = origin else {
+fn track_view(file: &FileEntry, saved_language: Option<&SubtitleLanguage>) -> Option<TrackView> {
+    let Origin::Track { track, .. } = &file.origin else {
         return None;
     };
+    let language = file.effective_language(saved_language);
+    let planned_output = track_candidate_names(&file.display_name(), language, track)
+        .next()
+        .unwrap_or_default();
     Some(TrackView {
         id: track.id,
         name: track.name.clone(),
         forced: track.forced,
         hearing_impaired: track.hearing_impaired,
         from: ConvertedFormat::of(track.format),
+        planned_output,
     })
 }
 
@@ -1007,9 +1119,10 @@ pub fn listing_view(listing: Listing) -> ListingView {
     }
 }
 
-pub fn added_view(added: usize, skipped: Vec<SkippedPath>, limit_reached: bool) -> AddedView {
+pub fn added_view(ids: Vec<u64>, skipped: Vec<SkippedPath>, limit_reached: bool) -> AddedView {
     AddedView {
-        added,
+        added: ids.len(),
+        ids,
         skipped: skipped
             .into_iter()
             .map(|skipped| SkippedView {
@@ -1025,9 +1138,9 @@ pub fn added_view(added: usize, skipped: Vec<SkippedPath>, limit_reached: bool) 
 
 /// VIDEO-01, VIDEO-03 and VIDEO-06: besides the files, the chosen videos that gave no rows,
 /// their tracks left out, and the videos in folders that were not read.
-pub fn gathered_view(added: usize, gathered: Gathered, read: ReadVideos) -> AddedView {
+pub fn gathered_view(ids: Vec<u64>, gathered: Gathered, read: ReadVideos) -> AddedView {
     let limit_reached = gathered.limit_reached || read.limit_reached;
-    let mut view = added_view(added, gathered.skipped, limit_reached);
+    let mut view = added_view(ids, gathered.skipped, limit_reached);
     view.skipped
         .extend(read.skipped.into_iter().map(|(video, skip)| SkippedView {
             path: text_of(&video),

@@ -9,6 +9,7 @@ import {
   TOKEN_HEADER,
   TOKEN_PATTERN,
   TOKEN_STORAGE_KEY,
+  UPLOAD_AFTER_PARAMETER,
   UPLOAD_NAME_PARAMETER,
 } from "./constants.js";
 
@@ -97,10 +98,17 @@ export const api = {
   encodings: () => request(HTTP_METHODS.get, ROUTES.encodings),
   languages: () => request(HTTP_METHODS.get, ROUTES.languages),
   browse: (path) => request(HTTP_METHODS.post, ROUTES.browse, { path }),
-  add: (paths, includeSubfolders) =>
-    request(HTTP_METHODS.post, ROUTES.add, { paths, includeSubfolders }),
-  upload: (file) => {
+  // VIDEO-10: `tracks`, when given, are the IDs of the tracks to take out of the videos. UI-21:
+  // `after`, when given, is the row the files go below; otherwise they go to the top.
+  add: (paths, includeSubfolders, tracks, after) =>
+    request(HTTP_METHODS.post, ROUTES.add, { paths, includeSubfolders, tracks, after }),
+  videoTracks: (paths) => request(HTTP_METHODS.post, ROUTES.videoTracks, { paths }),
+  takeVideos: () => request(HTTP_METHODS.post, ROUTES.takeVideos),
+  upload: (file, after) => {
     const query = new URLSearchParams({ [UPLOAD_NAME_PARAMETER]: file.name });
+    if (after !== undefined) {
+      query.set(UPLOAD_AFTER_PARAMETER, String(after));
+    }
     return request(HTTP_METHODS.post, `${ROUTES.upload}?${query}`, file);
   },
   preview: (id) => request(HTTP_METHODS.get, fileRoute(id, FILE_ACTIONS.preview)),

@@ -1,19 +1,20 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 
 use serde::Deserialize;
 use serde_json::Value;
 use subutf8_core::constants::{MAXIMUM_FILE_BYTES, UTF8_BYTE_ORDER_MARK};
 use subutf8_core::language::SubtitleLanguage;
+use subutf8_core::matroska_index::{IndexedTrack, subtitles_only};
 use subutf8_core::picture_subtitles::{
     PictureSubtitle, pgs_subtitles, portable_greymap, subrip_from_ocr, vobsub_subtitles,
 };
@@ -23,16 +24,18 @@ use subutf8_core::video_track::{SubtitleTrack, TrackFormat};
 use tempfile::{Builder, TempDir};
 
 use crate::constants::{
-    ERROR_LINE_PREFIX, EXECUTE_PERMISSION_BITS, GUARD_INTERVAL, IDENTIFICATION_FILE_NAME,
-    IDENTIFY_AS_JSON_OPTION, INTERFACE_LANGUAGE, INTERFACE_LANGUAGE_OPTION, LOCALE_VARIABLE,
-    MATROSKA_CONTAINER, MAXIMUM_PICTURE_TRACK_BYTES, MESSAGES_FILE_NAME, MKVEXTRACT_PROGRAM,
-    MKVMERGE_PROGRAM, MP4_CONTAINERS, NO_AUDIO_OPTION, NO_CHAPTERS_OPTION, NO_GLOBAL_TAGS_OPTION,
-    NO_VIDEO_OPTION, OCR_BATCH_SIZE, OCR_FALLBACK_LANGUAGE, OCR_LANGUAGE_OPTION,
-    OCR_LIST_LANGUAGES_OPTION, OCR_PAGE_MODE, OCR_PAGE_MODE_OPTION, OCR_PAGE_SEPARATOR,
-    OCR_PICTURE_EXTENSION, OCR_PICTURE_LIST_FILE_NAME, OCR_TEXT_FILE_NAME, OCR_THREAD_LIMIT,
-    OCR_THREAD_LIMIT_VARIABLE, OCR_TO_STANDARD_OUTPUT, OUTPUT_OPTION, PGS_FILE_EXTENSION,
-    PICTURE_SUBTITLE_CODECS, PRIVATE_FOLDER_PERMISSIONS, QUIET_OPTION, REMUXED_CONTAINERS,
-    REMUXED_FILE_NAME, STANDARD_INPUT_PATH, SUBTITLE_TRACKS_OPTION, SUBTITLES_TRACK_TYPE,
+    ERROR_LINE_PREFIX, EXECUTE_PERMISSION_BITS, FINISHED_PERCENT, GUARD_INTERVAL,
+    IDENTIFICATION_FILE_NAME, IDENTIFY_AS_JSON_OPTION, INTERFACE_LANGUAGE,
+    INTERFACE_LANGUAGE_OPTION, LAST_RUNNING_PERCENT, LOCALE_VARIABLE, MATROSKA_CONTAINER,
+    MAXIMUM_PICTURE_TRACK_BYTES, MESSAGES_FILE_NAME, MKVEXTRACT_PROGRAM, MKVMERGE_PROGRAM,
+    MP4_CONTAINERS, NO_AUDIO_OPTION, NO_CHAPTERS_OPTION, NO_GLOBAL_TAGS_OPTION, NO_VIDEO_OPTION,
+    OCR_BATCH_SIZE, OCR_FALLBACK_LANGUAGE, OCR_LANGUAGE_OPTION, OCR_LIST_LANGUAGES_OPTION,
+    OCR_PAGE_MODE, OCR_PAGE_MODE_OPTION, OCR_PAGE_SEPARATOR, OCR_PICTURE_EXTENSION,
+    OCR_PICTURE_LIST_FILE_NAME, OCR_TEXT_FILE_NAME, OCR_THREAD_LIMIT, OCR_THREAD_LIMIT_VARIABLE,
+    OCR_TO_STANDARD_OUTPUT, OUTPUT_OPTION, PGS_FILE_EXTENSION, PICTURE_SUBTITLE_CODECS,
+    PRIVATE_FOLDER_PERMISSIONS, PROCESS_FOLDER, PROCESS_INPUT_OUTPUT_FILE_NAME, QUIET_OPTION,
+    READ_CHARACTERS_PREFIX, REMUXED_CONTAINERS, REMUXED_FILE_NAME, STANDARD_INPUT_PATH,
+    STARTING_PERCENT, SUBTITLE_TRACKS_OPTION, SUBTITLES_ONLY_FILE_NAME, SUBTITLES_TRACK_TYPE,
     SUCCESS_EXIT_CODE, TESSERACT_PROGRAM, TIMED_TEXT_MINIMUM_VERSION, TRACK_FILE_EXTENSION,
     TRACK_FILE_SEPARATOR, TRACK_ID_SEPARATOR, TRACKS_FOLDER_PREFIX, TRACKS_MODE, UTF8_LOCALE,
     VERSION_OPTION, VERSION_PART_SEPARATOR, VERSION_PREFIX, VOBSUB_FILE_EXTENSION,
@@ -83,6 +86,13 @@ pub struct ExtractedTrack {
     pub text: Arc<[u8]>,
 }
 
+/// VIDEO-09: a track to extract, with its number in the Matroska file, which the index goes by.
+#[derive(Debug, Clone)]
+struct WantedTrack {
+    track: SubtitleTrack,
+    number: Option<u64>,
+}
+
 /// VIDEO-03: a subtitle track that is not read, for the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftOutTrack {
@@ -123,6 +133,13 @@ pub struct VideoTracks {
     pub left_out: Vec<LeftOutTrack>,
 }
 
+/// VIDEO-10: a video's subtitle tracks that SubUTF8 can take out, before any is, and the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackList {
+    pub tracks: Vec<SubtitleTrack>,
+    pub left_out: Vec<LeftOutTrack>,
+}
+
 /// VIDEO-06: why a video's subtitles were not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoProblem {
@@ -148,14 +165,19 @@ pub enum VideoProblem {
 /// included (SAFE-11 to SAFE-13). It is opened again as subtitle files are (SAFE-11, SAFE-12) and
 /// handed to MKVToolNix, which writes only into a private folder in the data folder; the folder
 /// is gone when this returns. It blocks until MKVToolNix finishes or is stopped. Pictures are
-/// read in the track's language, else `saved_language` (VIDEO-08).
+/// read in the track's language, else `saved_language` (VIDEO-08). `progress` follows how much of
+/// the video has been read, in percent (VIDEO-06). With `chosen`, only the tracks with those IDs
+/// are taken out (VIDEO-10).
 pub fn read_video(
     video: &Path,
     tools: Option<&MkvToolNix>,
     data_folder: &Path,
     saved_language: Option<&SubtitleLanguage>,
     cancel: &AtomicBool,
+    progress: &AtomicU8,
+    chosen: Option<&[u32]>,
 ) -> Result<VideoTracks, VideoProblem> {
+    progress.store(STARTING_PERCENT, Ordering::Relaxed);
     let tools = tools.ok_or(VideoProblem::NoMkvToolNix)?;
     let video = open_source(video).map_err(|error| VideoProblem::Unreadable(error.into()))?;
     let folder = private_folder(data_folder)?;
@@ -168,6 +190,8 @@ pub fn read_video(
         folder: folder.path(),
         ocr: ocr.as_ref(),
         cancel,
+        progress,
+        chosen,
     };
     let identification = identify(tools, &video, folder.path(), cancel)?;
     if identification.container.is_matroska() {
@@ -179,12 +203,61 @@ pub fn read_video(
     read_remuxed(&reading, &video, identification)
 }
 
+/// VIDEO-10: a video's subtitle tracks as `read_video` would take them out, found by `mkvmerge
+/// -J` alone, so the person can choose among them first. The video is opened and checked as for
+/// reading; nothing is extracted.
+pub fn list_tracks(
+    video: &Path,
+    tools: Option<&MkvToolNix>,
+    data_folder: &Path,
+    cancel: &AtomicBool,
+) -> Result<TrackList, VideoProblem> {
+    let tools = tools.ok_or(VideoProblem::NoMkvToolNix)?;
+    let video = open_source(video).map_err(|error| VideoProblem::Unreadable(error.into()))?;
+    let folder = private_folder(data_folder)?;
+    let identification = identify(tools, &video, folder.path(), cancel)?;
+    let can_read_pictures = tools.tesseract.is_some();
+    if identification.container.is_matroska() {
+        let (wanted, left_out) = pick_tracks(identification, can_read_pictures);
+        let tracks = wanted.into_iter().map(|wanted| wanted.track).collect();
+        return Ok(TrackList { tracks, left_out });
+    }
+    if !identification.container.is_remuxed() {
+        return Err(VideoProblem::NotAVideo);
+    }
+    let is_mp4 = identification.container.is_mp4();
+    let (copied, left_out) = split_subtitle_tracks(identification.tracks, can_read_pictures);
+    if is_mp4 && copied.is_empty() && left_out.is_empty() {
+        check_timed_text_support(tools)?;
+    }
+    let tracks = copied.into_iter().map(copied_track).collect();
+    Ok(TrackList { tracks, left_out })
+}
+
+/// VIDEO-10: a track of another kind of video as its copy will hold it: text becomes SubRip, and
+/// pictures keep their format.
+fn copied_track(track: IdentifiedTrack) -> SubtitleTrack {
+    let format = picture_codec_id(track.codec.as_deref())
+        .and_then(TrackFormat::of_codec)
+        .unwrap_or(TrackFormat::SubRip);
+    track.properties.subtitle_track(track.id, format)
+}
+
+/// VIDEO-10: without a choice, every track is taken out.
+fn is_chosen(chosen: Option<&[u32]>, id: u32) -> bool {
+    chosen.is_none_or(|ids| ids.contains(&id))
+}
+
 /// What reading one video needs besides the video itself.
+#[derive(Clone, Copy)]
 struct Reading<'setup> {
     tools: &'setup MkvToolNix,
     folder: &'setup Path,
     ocr: Option<&'setup Ocr<'setup>>,
     cancel: &'setup AtomicBool,
+    progress: &'setup AtomicU8,
+    /// VIDEO-10: the IDs of the tracks to take out, when the person chose some.
+    chosen: Option<&'setup [u32]>,
 }
 
 /// VIDEO-08: Tesseract, and the saved language for picture tracks without their own.
@@ -193,21 +266,125 @@ struct Ocr<'setup> {
     saved_language: Option<&'setup SubtitleLanguage>,
 }
 
-/// VIDEO-02 and VIDEO-03: a Matroska file's SubRip tracks, all taken out in one pass.
+/// VIDEO-02, VIDEO-03 and VIDEO-09: a Matroska file's SubRip tracks, all taken out in one pass.
 fn read_matroska(
     reading: &Reading<'_>,
     video: &File,
     identification: Identification,
 ) -> Result<VideoTracks, VideoProblem> {
     let (wanted, left_out) = pick_tracks(identification, reading.ocr.is_some());
+    let wanted: Vec<WantedTrack> = wanted
+        .into_iter()
+        .filter(|wanted| is_chosen(reading.chosen, wanted.track.id))
+        .collect();
     if wanted.is_empty() {
         return Ok(VideoTracks {
             tracks: Vec::new(),
             left_out,
         });
     }
-    let tracks = extract(reading, video, wanted)?;
+    let tracks = extract_wanted(reading, video, wanted)?;
     Ok(VideoTracks { tracks, left_out })
+}
+
+/// VIDEO-02 and VIDEO-09: the wanted tracks, from a small file of their blocks when the video's
+/// index places them all, else from the video itself.
+fn extract_wanted(
+    reading: &Reading<'_>,
+    video: &File,
+    wanted: Vec<WantedTrack>,
+) -> Result<Vec<ExtractedTrack>, VideoProblem> {
+    let copy = indexed_copy(reading, video, &wanted)?;
+    if reading.cancel.load(Ordering::Relaxed) {
+        return Err(VideoProblem::Cancelled);
+    }
+    if copy.is_none() {
+        reading.progress.store(STARTING_PERCENT, Ordering::Relaxed);
+    }
+    extract(reading, copy.as_ref().unwrap_or(video), wanted)
+}
+
+/// VIDEO-09: the wanted tracks' blocks, read through the video's index into a small Matroska file
+/// in the private folder, which is returned open; the clusters read are the progress (VIDEO-06).
+/// None when a track's number is not known, the index cannot be used, or the file would pass
+/// LIMIT-06, which the guard holds it to.
+fn indexed_copy(
+    reading: &Reading<'_>,
+    video: &File,
+    wanted: &[WantedTrack],
+) -> Result<Option<File>, VideoProblem> {
+    let tracks: Option<Vec<IndexedTrack>> = wanted
+        .iter()
+        .map(|wanted| {
+            Some(IndexedTrack {
+                number: wanted.number?,
+                maximum_bytes: maximum_track_bytes(wanted.track.format),
+            })
+        })
+        .collect();
+    let read = |offset, length| read_part(reading, video, offset, length);
+    let report = |done, total| report_progress(reading.progress, done, total);
+    let fits = |bytes: &Vec<u8>| {
+        u64::try_from(bytes.len()).is_ok_and(|length| length <= MAXIMUM_PICTURE_TRACK_BYTES)
+    };
+    let small_file = tracks
+        .and_then(|tracks| subtitles_only(read, &tracks, report))
+        .filter(fits);
+    let Some(bytes) = small_file else {
+        return Ok(None);
+    };
+    let path = reading.folder.join(SUBTITLES_ONLY_FILE_NAME);
+    create_output(&path)?
+        .write_all(&bytes)
+        .map_err(|error| VideoProblem::DataFolderNotWritable(error.kind()))?;
+    open_source(&path)
+        .map(Some)
+        .map_err(|_| VideoProblem::Failed(None))
+}
+
+/// VIDEO-09: up to `length` bytes of the video at `offset`, fewer at its end; None once Cancel is
+/// pressed or the read fails.
+fn read_part(reading: &Reading<'_>, video: &File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    if reading.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut part = vec![0; length];
+    let mut filled = 0;
+    while filled < length {
+        let position = offset.checked_add(u64::try_from(filled).ok()?)?;
+        let read = video.read_at(&mut part[filled..], position).ok()?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    part.truncate(filled);
+    Some(part)
+}
+
+/// VIDEO-06: `done` of `total`, bytes read or clusters copied, as a percentage, which stays below
+/// 100 until the reading is finished and never goes back.
+fn report_progress(progress: &AtomicU8, done: u64, total: u64) {
+    if total == 0 {
+        return;
+    }
+    let percent = done.saturating_mul(u64::from(FINISHED_PERCENT)) / total;
+    let running = u8::try_from(percent)
+        .unwrap_or(LAST_RUNNING_PERCENT)
+        .min(LAST_RUNNING_PERCENT);
+    progress.fetch_max(running, Ordering::Relaxed);
+}
+
+/// VIDEO-06: how many bytes a running program has read, as the system counts them.
+fn bytes_read(program_id: u32) -> Option<u64> {
+    let counters = Path::new(PROCESS_FOLDER)
+        .join(program_id.to_string())
+        .join(PROCESS_INPUT_OUTPUT_FILE_NAME);
+    let counters = fs::read_to_string(counters).ok()?;
+    let count = counters
+        .lines()
+        .find_map(|line| line.strip_prefix(READ_CHARACTERS_PREFIX))?;
+    count.trim().parse().ok()
 }
 
 /// VIDEO-02 and VIDEO-03: another kind of video has its text subtitle tracks copied into a
@@ -221,12 +398,16 @@ fn read_remuxed(
     identification: Identification,
 ) -> Result<VideoTracks, VideoProblem> {
     let is_mp4 = identification.container.is_mp4();
-    let (text_track_ids, pictures) =
-        split_subtitle_tracks(identification.tracks, reading.ocr.is_some());
-    let has_no_subtitles = text_track_ids.is_empty() && pictures.is_empty();
+    let (copied, pictures) = split_subtitle_tracks(identification.tracks, reading.ocr.is_some());
+    let has_no_subtitles = copied.is_empty() && pictures.is_empty();
     if is_mp4 && has_no_subtitles {
         check_timed_text_support(reading.tools)?;
     }
+    let text_track_ids: Vec<u32> = copied
+        .iter()
+        .map(|track| track.id)
+        .filter(|id| is_chosen(reading.chosen, *id))
+        .collect();
     if text_track_ids.is_empty() {
         return Ok(VideoTracks {
             tracks: Vec::new(),
@@ -235,35 +416,39 @@ fn read_remuxed(
     }
     let copy = remux(reading, video, &text_track_ids)?;
     let copy_identification = identify(reading.tools, &copy, reading.folder, reading.cancel)?;
-    let read = read_matroska(reading, &copy, copy_identification)?;
+    let whole_copy = Reading {
+        chosen: None,
+        ..*reading
+    };
+    let read = read_matroska(&whole_copy, &copy, copy_identification)?;
     Ok(with_video_ids(read, &text_track_ids, pictures))
 }
 
-/// VIDEO-03 and VIDEO-08: a video's subtitle tracks to copy, by their IDs, and those made of
-/// pictures that are left out, under the Matroska codec ID the page names them by. Pictures that
-/// OCR reads are copied when Tesseract is installed.
+/// VIDEO-03 and VIDEO-08: a video's subtitle tracks to copy, and those made of pictures that are
+/// left out, under the Matroska codec ID the page names them by. Pictures that OCR reads are
+/// copied when Tesseract is installed.
 fn split_subtitle_tracks(
     tracks: Vec<IdentifiedTrack>,
     can_read_pictures: bool,
-) -> (Vec<u32>, Vec<LeftOutTrack>) {
-    let mut copied_track_ids = Vec::new();
+) -> (Vec<IdentifiedTrack>, Vec<LeftOutTrack>) {
+    let mut copied = Vec::new();
     let mut pictures = Vec::new();
     let subtitle_tracks = tracks
         .into_iter()
         .filter(|track| track.kind == SUBTITLES_TRACK_TYPE);
     for track in subtitle_tracks {
         let Some(codec_id) = picture_codec_id(track.codec.as_deref()) else {
-            copied_track_ids.push(track.id);
+            copied.push(track);
             continue;
         };
         let is_readable = TrackFormat::of_codec(codec_id).is_some();
         if is_readable && can_read_pictures {
-            copied_track_ids.push(track.id);
+            copied.push(track);
             continue;
         }
         pictures.push(left_out_pictures(track.id, codec_id, is_readable));
     }
-    (copied_track_ids, pictures)
+    (copied, pictures)
 }
 
 /// VIDEO-08: pictures OCR could read only lack Tesseract; others are not read at all.
@@ -408,7 +593,7 @@ fn identify(
         ])
         .stdout(create_output(&output_path)?)
         .stderr(Stdio::null());
-    let status = run_guarded(command, Some(video), folder, cancel)?;
+    let status = run_guarded(command, Some(video), folder, cancel, None)?;
     let identification = read_source(&output_path)
         .ok()
         .and_then(|json| serde_json::from_slice::<Identification>(&json).ok());
@@ -425,7 +610,7 @@ fn identify(
 fn pick_tracks(
     identification: Identification,
     can_read_pictures: bool,
-) -> (Vec<SubtitleTrack>, Vec<LeftOutTrack>) {
+) -> (Vec<WantedTrack>, Vec<LeftOutTrack>) {
     let mut wanted = Vec::new();
     let mut left_out = Vec::new();
     let subtitle_tracks = identification
@@ -453,19 +638,23 @@ fn pick_tracks(
             left_out.push(LeftOutTrack::TooLarge { id: track.id });
             continue;
         }
-        wanted.push(track.properties.subtitle_track(track.id, format));
+        wanted.push(WantedTrack {
+            number: track.properties.number,
+            track: track.properties.subtitle_track(track.id, format),
+        });
     }
     (wanted, left_out)
 }
 
-/// VIDEO-02: every wanted track in one pass of `mkvextract`, each into its own file, named
-/// relative to the private folder it runs in.
+/// VIDEO-02: every wanted track in one pass of `mkvextract` over `source`, the video or a small
+/// file of its blocks (VIDEO-09), each into its own file, named relative to the private folder it
+/// runs in. The reading is then finished, whatever OCR still does (VIDEO-06).
 fn extract(
     reading: &Reading<'_>,
-    video: &File,
-    wanted: Vec<SubtitleTrack>,
+    source: &File,
+    wanted: Vec<WantedTrack>,
 ) -> Result<Vec<ExtractedTrack>, VideoProblem> {
-    let track_files = wanted.iter().map(|track| {
+    let track_files = wanted.iter().map(|WantedTrack { track, .. }| {
         format!(
             "{}{TRACK_FILE_SEPARATOR}{}",
             track.id,
@@ -482,10 +671,11 @@ fn extract(
             TRACKS_MODE,
         ])
         .args(track_files);
-    run_writing(command, video, reading.folder, reading.cancel)?;
+    run_writing(command, source, reading)?;
+    reading.progress.store(FINISHED_PERCENT, Ordering::Relaxed);
     wanted
         .into_iter()
-        .map(|track| read_track(reading, track))
+        .map(|wanted| read_track(reading, wanted.track))
         .collect()
 }
 
@@ -509,26 +699,32 @@ fn remux(reading: &Reading<'_>, video: &File, track_ids: &[u32]) -> Result<File,
         ])
         .arg(track_list.join(TRACK_ID_SEPARATOR))
         .arg(STANDARD_INPUT_PATH);
-    run_writing(command, video, reading.folder, reading.cancel)?;
+    run_writing(command, video, reading)?;
     let copy = reading.folder.join(REMUXED_FILE_NAME);
     open_source(&copy).map_err(|_| VideoProblem::Failed(None))
 }
 
-/// VIDEO-02 and VIDEO-06: runs a program that writes into the private folder, with its messages
-/// kept there. Exit code 2 skips the video, with MKVToolNix's first error line.
+/// VIDEO-02 and VIDEO-06: runs a program that reads `input` and writes into the private folder,
+/// with its messages kept there and its progress followed. Exit code 2 skips the video, with
+/// MKVToolNix's first error line.
 fn run_writing(
     mut command: Command,
-    video: &File,
-    folder: &Path,
-    cancel: &AtomicBool,
+    input: &File,
+    reading: &Reading<'_>,
 ) -> Result<(), VideoProblem> {
-    let messages_path = folder.join(MESSAGES_FILE_NAME);
+    let messages_path = reading.folder.join(MESSAGES_FILE_NAME);
     let messages = create_output(&messages_path)?;
     let error_messages = messages
         .try_clone()
         .map_err(|error| VideoProblem::DataFolderNotWritable(error.kind()))?;
     command.stdout(messages).stderr(error_messages);
-    let status = run_guarded(command, Some(video), folder, cancel)?;
+    let status = run_guarded(
+        command,
+        Some(input),
+        reading.folder,
+        reading.cancel,
+        Some(reading.progress),
+    )?;
     if succeeded(status) {
         return Ok(());
     }
@@ -699,7 +895,7 @@ fn recognise(
         ])
         .stdout(create_output(&text_path)?)
         .stderr(create_output(&messages_path)?);
-    let status = run_guarded(command, None, reading.folder, reading.cancel)?;
+    let status = run_guarded(command, None, reading.folder, reading.cancel, None)?;
     if !status.success() {
         let messages = read_source(&messages_path).unwrap_or_default();
         return Err(VideoProblem::Failed(first_error_line(&messages)));
@@ -724,13 +920,17 @@ fn create_output(path: &Path) -> Result<File, VideoProblem> {
 /// is emptied but for the locale, so variables such as `MKVTOOLNIX_OPTIONS` cannot add options,
 /// and for one thread for Tesseract, which is faster with many small pictures; MKVToolNix
 /// ignores it. Every 100 ms the program is stopped if Cancel was pressed or a file in the folder
-/// grew past its limit.
+/// grew past its limit, and `progress`, when given, follows how much of its input it has read.
 fn run_guarded(
     mut command: Command,
     input: Option<&File>,
     folder: &Path,
     cancel: &AtomicBool,
+    progress: Option<&AtomicU8>,
 ) -> Result<ExitStatus, VideoProblem> {
+    let input_bytes = input
+        .and_then(|video| video.metadata().ok())
+        .map_or(0, |metadata| metadata.len());
     let standard_input =
         match input {
             Some(video) => Stdio::from(video.try_clone().map_err(|error| {
@@ -755,6 +955,10 @@ fn run_guarded(
         if let Some(problem) = problem {
             stop(&mut program);
             return Err(problem);
+        }
+        if let Some(progress) = progress {
+            let done = bytes_read(program.id()).unwrap_or_default();
+            report_progress(progress, done, input_bytes);
         }
         thread::sleep(GUARD_INTERVAL);
     }
@@ -884,6 +1088,8 @@ struct IdentifiedTrack {
 #[derive(Default, Deserialize)]
 struct TrackProperties {
     codec_id: Option<String>,
+    /// VIDEO-09: the track's number in the Matroska file, which its index goes by.
+    number: Option<u64>,
     language: Option<String>,
     language_ietf: Option<String>,
     track_name: Option<String>,
@@ -927,6 +1133,7 @@ mod tests {
         installed_tools, mux_video,
     };
     use encoding_rs::{WINDOWS_1250, WINDOWS_1252};
+    use std::ops::RangeInclusive;
     use std::os::unix::fs::symlink;
     use std::time::{Duration, Instant};
 
@@ -942,6 +1149,16 @@ mod tests {
     const PERMISSION_BITS: u32 = 0o777;
     const EXECUTABLE: u32 = 0o755;
     const NOT_EXECUTABLE: u32 = 0o644;
+    const SSA_SUBTITLES: &str = "[Script Info]\nScriptType: v4.00\n\n[Events]\nFormat: Marked, \
+        Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,\
+        0:00:03.50,0:00:05.00,Default,,0000,0000,0000,,Second\nDialogue: Marked=0,0:00:01.00,\
+        0:00:02.00,Default,,0000,0000,0000,,{\\i1}First{\\i0}\n";
+    const WEBVTT_SUBTITLES: &str = "WEBVTT\n\nNOTE kept out\n\none\n00:01.000 --> 00:02.000 \
+        align:start\n<v Ana>Bună ziua!</v>\n";
+    /// The progress test's input, of which its program reads half.
+    const PROGRESS_INPUT_BYTES: usize = 1024 * 1024;
+    const PROGRESS_READ_BYTES: usize = PROGRESS_INPUT_BYTES / 2;
+    const PROGRESS_EXPECTED_PERCENT: RangeInclusive<u8> = 40..=60;
 
     fn read(video: &Path, data_folder: &Path) -> Result<VideoTracks, VideoProblem> {
         read_video(
@@ -950,6 +1167,8 @@ mod tests {
             data_folder,
             None,
             &AtomicBool::new(false),
+            &AtomicU8::new(STARTING_PERCENT),
+            None,
         )
     }
 
@@ -1090,21 +1309,9 @@ mod tests {
     fn ssa_and_webvtt_tracks_become_subrip() {
         let folder = tempfile::tempdir().unwrap();
         let ssa = folder.path().join("talk.ssa");
-        fs::write(
-            &ssa,
-            "[Script Info]\nScriptType: v4.00\n\n[Events]\nFormat: Marked, Start, End, Style, \
-             Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:03.50,\
-             0:00:05.00,Default,,0000,0000,0000,,Second\nDialogue: Marked=0,0:00:01.00,\
-             0:00:02.00,Default,,0000,0000,0000,,{\\i1}First{\\i0}\n",
-        )
-        .unwrap();
+        fs::write(&ssa, SSA_SUBTITLES).unwrap();
         let webvtt = folder.path().join("talk.vtt");
-        fs::write(
-            &webvtt,
-            "WEBVTT\n\nNOTE kept out\n\none\n00:01.000 --> 00:02.000 align:start\n\
-             <v Ana>Bună ziua!</v>\n",
-        )
-        .unwrap();
+        fs::write(&webvtt, WEBVTT_SUBTITLES).unwrap();
         let video = folder.path().join("Film.mkv");
         mux_video(&video, &[("", &ssa), ("", &webvtt)]);
         let read = read(&video, &folder.path().join("data")).unwrap();
@@ -1213,6 +1420,8 @@ mod tests {
             &folder.path().join("data"),
             None,
             &AtomicBool::new(false),
+            &AtomicU8::new(STARTING_PERCENT),
+            None,
         )
         .unwrap();
         assert!(read.tracks.is_empty());
@@ -1262,6 +1471,8 @@ printf '%s\n' '{identification}'
             &folder.join("data"),
             None,
             &AtomicBool::new(false),
+            &AtomicU8::new(STARTING_PERCENT),
+            None,
         )
     }
 
@@ -1340,22 +1551,28 @@ printf '%s\n' '{identification}'
         };
         assert_eq!(read(&truncated, &folder.path().join("data")), Ok(nothing));
         let private = tempfile::tempdir().unwrap();
-        let missing = SubtitleTrack {
-            id: 5,
-            language: None,
-            name: None,
-            forced: false,
-            hearing_impaired: false,
-            format: TrackFormat::SubRip,
+        let missing = WantedTrack {
+            track: SubtitleTrack {
+                id: 5,
+                language: None,
+                name: None,
+                forced: false,
+                hearing_impaired: false,
+                format: TrackFormat::SubRip,
+            },
+            number: None,
         };
         let opened = open_source(&video).unwrap();
         let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(STARTING_PERCENT);
         let tools = installed_tools();
         let reading = Reading {
             tools: &tools,
             folder: private.path(),
             ocr: None,
             cancel: &cancel,
+            progress: &progress,
+            chosen: None,
         };
         let failed = extract(&reading, &opened, vec![missing]);
         let Err(VideoProblem::Failed(Some(line))) = &failed else {
@@ -1412,8 +1629,9 @@ printf '%s\n' '{identification}'
         assert_eq!(MkvToolNix::find(None, None), None);
         let missing = own.path().join("missing.mkv");
         let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(STARTING_PERCENT);
         assert_eq!(
-            read_video(&missing, None, own.path(), None, &cancel),
+            read_video(&missing, None, own.path(), None, &cancel, &progress, None),
             Err(VideoProblem::NoMkvToolNix)
         );
     }
@@ -1457,7 +1675,8 @@ printf '%s\n' '{identification}'
         let video = File::open(&source).unwrap();
         let script = "PATH=/usr/bin:/bin; cat /proc/self/fd/0 > video.copy; env > environment.txt";
         let cancel = AtomicBool::new(false);
-        let status = run_guarded(shell(script), Some(&video), folder.path(), &cancel).unwrap();
+        let status =
+            run_guarded(shell(script), Some(&video), folder.path(), &cancel, None).unwrap();
         assert!(status.success());
         assert_eq!(
             fs::read(folder.path().join("video.copy")).unwrap(),
@@ -1485,6 +1704,7 @@ printf '%s\n' '{identification}'
             Some(&video),
             folder.path(),
             &AtomicBool::new(false),
+            None,
         );
         assert_eq!(result, Err(VideoProblem::TrackTooLarge));
         assert!(started.elapsed() < STOP_WITHIN);
@@ -1505,7 +1725,7 @@ printf '%s\n' '{identification}'
         );
         let identification: Identification = serde_json::from_str(&json).unwrap();
         let (wanted, left_out) = pick_tracks(identification, true);
-        let wanted: Vec<u32> = wanted.iter().map(|track| track.id).collect();
+        let wanted: Vec<u32> = wanted.iter().map(|wanted| wanted.track.id).collect();
         assert_eq!(wanted, [2]);
         assert_eq!(left_out, [LeftOutTrack::TooLarge { id: 1 }]);
     }
@@ -1523,7 +1743,7 @@ printf '%s\n' '{identification}'
                 cancel.store(true, Ordering::Relaxed);
             });
             let script = "PATH=/usr/bin:/bin; exec sleep 60";
-            run_guarded(shell(script), Some(&video), folder.path(), &cancel)
+            run_guarded(shell(script), Some(&video), folder.path(), &cancel, None)
         });
         assert_eq!(result, Err(VideoProblem::Cancelled));
         assert!(started.elapsed() < STOP_WITHIN);
@@ -1551,5 +1771,254 @@ printf '%s\n' '{identification}'
         assert!(fs::symlink_metadata(&link).is_ok());
         assert!(outside.path().join("kept.srt").is_file());
         assert!(settings.is_file());
+    }
+
+    /// Runs `check` with a Reading in its own private folder, the opened video, and the tracks
+    /// it would extract.
+    fn with_reading<T>(
+        video: &Path,
+        check: impl FnOnce(&Reading<'_>, &File, Vec<WantedTrack>) -> T,
+    ) -> T {
+        let private = tempfile::tempdir().unwrap();
+        let tools = installed_tools();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(STARTING_PERCENT);
+        let ocr = tools.tesseract.as_deref().map(|tesseract| Ocr {
+            tesseract,
+            saved_language: None,
+        });
+        let reading = Reading {
+            tools: &tools,
+            folder: private.path(),
+            ocr: ocr.as_ref(),
+            cancel: &cancel,
+            progress: &progress,
+            chosen: None,
+        };
+        let opened = open_source(video).unwrap();
+        let identification = identify(&tools, &opened, private.path(), &cancel).unwrap();
+        let (wanted, _) = pick_tracks(identification, reading.ocr.is_some());
+        check(&reading, &opened, wanted)
+    }
+
+    /// A video with a track of each text format: SubRip, ASS, SSA and WebVTT.
+    fn text_formats_video(folder: &Path) -> PathBuf {
+        let ass = folder.join("signs.ass");
+        fs::write(&ass, ASS_SUBTITLES).unwrap();
+        let ssa = folder.join("talk.ssa");
+        fs::write(&ssa, SSA_SUBTITLES).unwrap();
+        let webvtt = folder.join("talk.vtt");
+        fs::write(&webvtt, WEBVTT_SUBTITLES).unwrap();
+        let video = folder.join("Formats.mkv");
+        let subrip = fixture_source("windows-1250-romanian");
+        mux_video(
+            &video,
+            &[
+                ("--sub-charset 0:windows-1250", &subrip),
+                ("", &ass),
+                ("", &ssa),
+                ("", &webvtt),
+            ],
+        );
+        video
+    }
+
+    /// VIDEO-09: the fixtures and a video of every text format are read through their index, and
+    /// give the tracks a whole read gives, pictures read with OCR included. The reading then
+    /// counts as finished (VIDEO-06).
+    #[test]
+    fn the_index_gives_what_a_whole_read_gives() {
+        let folder = tempfile::tempdir().unwrap();
+        let videos = [
+            fixture_video("video-tracks.mkv"),
+            fixture_video("picture-tracks.mks"),
+            fixture_video("garbled-track.mks"),
+            text_formats_video(folder.path()),
+        ];
+        for video in &videos {
+            with_reading(video, |reading, opened, wanted| {
+                let Some(copy) = indexed_copy(reading, opened, &wanted).unwrap() else {
+                    panic!("{}: the index was not used", video.display());
+                };
+                let whole = extract(reading, opened, wanted.clone()).unwrap();
+                let indexed = extract(reading, &copy, wanted).unwrap();
+                assert_eq!(indexed, whole, "{}", video.display());
+                assert_eq!(reading.progress.load(Ordering::Relaxed), FINISHED_PERCENT);
+            });
+        }
+    }
+
+    /// VIDEO-09: a video whose subtitles are not indexed, or have no statistics to check the
+    /// index by, is read whole, with the same text.
+    #[test]
+    fn videos_without_a_usable_index_are_read_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = fixture_source("windows-1250-romanian");
+        let unindexed = folder.path().join("Unindexed.mkv");
+        mux_video(
+            &unindexed,
+            &[("--sub-charset 0:windows-1250 --cues 0:none", &source)],
+        );
+        let uncounted = folder.path().join("Uncounted.mkv");
+        mux_video(
+            &uncounted,
+            &[(
+                "--disable-track-statistics-tags --sub-charset 0:windows-1250",
+                &source,
+            )],
+        );
+        for video in [&unindexed, &uncounted] {
+            let copy = with_reading(video, |reading, opened, wanted| {
+                indexed_copy(reading, opened, &wanted).unwrap()
+            });
+            assert!(copy.is_none(), "{}", video.display());
+            let read = read(video, &folder.path().join("data")).unwrap();
+            assert_eq!(text(&read, 0), extracted("windows-1250-romanian"));
+        }
+    }
+
+    /// VIDEO-06: while a program runs, the progress follows how much of its input it has read, as
+    /// the system counts it.
+    #[test]
+    fn progress_follows_what_the_program_has_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let input = folder.path().join("input");
+        fs::write(&input, vec![0; PROGRESS_INPUT_BYTES]).unwrap();
+        let video = File::open(&input).unwrap();
+        let script = format!(
+            "PATH=/usr/bin:/bin; dd bs={PROGRESS_READ_BYTES} count=1 of=/dev/null 2>/dev/null; \
+             sleep 0.5"
+        );
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(STARTING_PERCENT);
+        let status = run_guarded(
+            shell(&script),
+            Some(&video),
+            folder.path(),
+            &cancel,
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(status.success());
+        let percent = progress.load(Ordering::Relaxed);
+        assert!(PROGRESS_EXPECTED_PERCENT.contains(&percent), "{percent}");
+    }
+
+    /// The IDs of a reading's tracks, in order.
+    fn track_ids(read: &VideoTracks) -> Vec<u32> {
+        read.tracks
+            .iter()
+            .map(|extracted| extracted.track.id)
+            .collect()
+    }
+
+    /// VIDEO-10: only the chosen tracks are taken out, from a Matroska video and from an MP4,
+    /// whose copy holds only them; their IDs stay the video's.
+    #[test]
+    fn only_the_chosen_tracks_are_taken_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let read_chosen = |video: &Path, chosen: &[u32]| {
+            read_video(
+                video,
+                Some(&installed_tools()),
+                &data,
+                None,
+                &AtomicBool::new(false),
+                &AtomicU8::new(STARTING_PERCENT),
+                Some(chosen),
+            )
+            .unwrap()
+        };
+        let matroska = read_chosen(&fixture_video("video-tracks.mkv"), &[3]);
+        assert_eq!(track_ids(&matroska), [3]);
+        assert_eq!(text(&matroska, 0), extracted("english-signs"));
+        let two = read_chosen(&fixture_video("video-tracks.mkv"), &[1, 2]);
+        assert_eq!(track_ids(&two), [1, 2]);
+        let mp4 = read_chosen(&fixture_video("video-tracks.mp4"), &[2]);
+        assert_eq!(track_ids(&mp4), [2]);
+        assert_eq!(text(&mp4, 0), extracted("ascii-only"));
+        let none = read_chosen(&fixture_video("video-tracks.mkv"), &[]);
+        assert!(none.tracks.is_empty());
+        assert_eq!(private_folders(&data), 0);
+    }
+
+    /// VIDEO-10: listing a video names the tracks reading would take out, with their language,
+    /// flags and format, takes none out, and leaves no private folder behind.
+    #[test]
+    fn listing_names_the_tracks_without_taking_them_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("data");
+        let tools = installed_tools();
+        let cancel = AtomicBool::new(false);
+        let listed = list_tracks(
+            &fixture_video("video-tracks.mkv"),
+            Some(&tools),
+            &data,
+            &cancel,
+        )
+        .unwrap();
+        let tracks: Vec<(u32, Option<String>, bool, TrackFormat)> = listed
+            .tracks
+            .iter()
+            .map(|track| {
+                let language = track.language.as_ref().map(|tag| tag.tag().to_owned());
+                (track.id, language, track.forced, track.format)
+            })
+            .collect();
+        let romanian = Some(String::from("ro"));
+        let expected = [
+            (1, romanian.clone(), false, TrackFormat::SubRip),
+            (2, romanian, true, TrackFormat::SubRip),
+            (3, Some(String::from("en")), false, TrackFormat::Ass),
+        ];
+        assert_eq!(tracks, expected);
+        assert!(listed.left_out.is_empty());
+        let mp4 = list_tracks(
+            &fixture_video("video-tracks.mp4"),
+            Some(&tools),
+            &data,
+            &cancel,
+        )
+        .unwrap();
+        let mp4_ids: Vec<u32> = mp4.tracks.iter().map(|track| track.id).collect();
+        assert_eq!(mp4_ids, [1, 2]);
+        let pictures = list_tracks(
+            &fixture_video("picture-tracks.mks"),
+            Some(&tools),
+            &data,
+            &cancel,
+        )
+        .unwrap();
+        let formats: Vec<TrackFormat> = pictures.tracks.iter().map(|track| track.format).collect();
+        assert_eq!(formats, [TrackFormat::Pgs, TrackFormat::VobSub]);
+        assert_eq!(
+            list_tracks(
+                &fixture_source("utf8-romanian"),
+                Some(&tools),
+                &data,
+                &cancel
+            ),
+            Err(VideoProblem::NotAVideo)
+        );
+        assert_eq!(
+            list_tracks(&fixture_video("video-tracks.mkv"), None, &data, &cancel),
+            Err(VideoProblem::NoMkvToolNix)
+        );
+        assert_eq!(private_folders(&data), 0);
+    }
+
+    /// VIDEO-06: the progress stays below 100 until the reading is finished, and never goes back.
+    #[test]
+    fn progress_stays_below_finished_and_never_goes_back() {
+        let progress = AtomicU8::new(STARTING_PERCENT);
+        report_progress(&progress, 3, 4);
+        assert_eq!(progress.load(Ordering::Relaxed), 75);
+        report_progress(&progress, 1, 4);
+        assert_eq!(progress.load(Ordering::Relaxed), 75);
+        report_progress(&progress, 5, 4);
+        assert_eq!(progress.load(Ordering::Relaxed), LAST_RUNNING_PERCENT);
+        report_progress(&progress, 1, 0);
+        assert_eq!(progress.load(Ordering::Relaxed), LAST_RUNNING_PERCENT);
     }
 }

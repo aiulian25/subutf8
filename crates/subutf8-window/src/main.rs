@@ -41,6 +41,7 @@ const NO_CONTENT_AREA_MESSAGE: &str = "the window has no content area";
 
 /// `ui/constants.js` sends and receives the same names.
 const PICK_FILES: &str = "files";
+const PICK_VIDEOS: &str = "videos";
 const PICK_FOLDERS: &str = "folders";
 const PICK_OUTPUT_FOLDER: &str = "output-folder";
 const DROPPED: &str = "dropped";
@@ -48,16 +49,20 @@ const PICKED_CALLBACK: &str = "subutf8Picked";
 /// NAME-11: a path that is not UTF-8 goes to the page as `{"hex": "…"}`, which the app reads.
 const HEX_KEY: &str = "hex";
 const FILES_TITLE: &str = "Add subtitle files";
+/// UI-20: the picker for taking subtitles out of videos shows videos alone.
+const VIDEOS_TITLE: &str = "Extract subtitles from videos";
 const FOLDERS_TITLE: &str = "Add folders";
 const OUTPUT_FOLDER_TITLE: &str = "Choose the output folder";
 const ADD_LABEL: &str = "_Add";
+const EXTRACT_LABEL: &str = "_Extract";
 const SELECT_LABEL: &str = "_Select";
 const CANCEL_LABEL: &str = "_Cancel";
 const SUBTITLES_FILTER_NAME: &str = "Subtitles and videos";
+const VIDEOS_FILTER_NAME: &str = "Videos";
 /// VIDEO-01: `.srt` files, and the videos whose subtitles are read, in any letter case, as in
 /// `crates/subutf8-core/src/constants.rs`.
-const PICKABLE_PATTERNS: [&str; 16] = [
-    "*.[sS][rR][tT]",
+const SUBTITLES_PATTERN: &str = "*.[sS][rR][tT]";
+const VIDEO_PATTERNS: [&str; 15] = [
     "*.[mM][kK][vV]",
     "*.[mM][kK][sS]",
     "*.[mM][kK]3[dD]",
@@ -77,9 +82,10 @@ const PICKABLE_PATTERNS: [&str; 16] = [
 /// SAFE-16: the only other pages the window lets through, and only to the system's browser.
 const PROJECT_PAGES: &str = "https://github.com/aiulian25/subutf8/";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pick {
     Files,
+    Videos,
     Folders,
     OutputFolder,
 }
@@ -88,6 +94,7 @@ impl Pick {
     fn from_message(message: &str) -> Option<Self> {
         match message {
             PICK_FILES => Some(Self::Files),
+            PICK_VIDEOS => Some(Self::Videos),
             PICK_FOLDERS => Some(Self::Folders),
             PICK_OUTPUT_FOLDER => Some(Self::OutputFolder),
             _ => None,
@@ -97,8 +104,21 @@ impl Pick {
     fn message(self) -> &'static str {
         match self {
             Self::Files => PICK_FILES,
+            Self::Videos => PICK_VIDEOS,
             Self::Folders => PICK_FOLDERS,
             Self::OutputFolder => PICK_OUTPUT_FOLDER,
+        }
+    }
+
+    /// The filter of a picker for files: subtitles and videos, or videos alone (UI-20).
+    fn filter(self) -> Option<(&'static str, Vec<&'static str>)> {
+        match self {
+            Self::Files => {
+                let patterns = [SUBTITLES_PATTERN].into_iter().chain(VIDEO_PATTERNS);
+                Some((SUBTITLES_FILTER_NAME, patterns.collect()))
+            }
+            Self::Videos => Some((VIDEOS_FILTER_NAME, VIDEO_PATTERNS.to_vec())),
+            Self::Folders | Self::OutputFolder => None,
         }
     }
 }
@@ -198,6 +218,12 @@ fn open(url: &str) -> Result<(), Box<dyn std::error::Error>> {
 fn choose(window: &Window, pick: Pick) -> Vec<PathBuf> {
     let (title, action, accept, multiple) = match pick {
         Pick::Files => (FILES_TITLE, gtk::FileChooserAction::Open, ADD_LABEL, true),
+        Pick::Videos => (
+            VIDEOS_TITLE,
+            gtk::FileChooserAction::Open,
+            EXTRACT_LABEL,
+            true,
+        ),
         Pick::Folders => (
             FOLDERS_TITLE,
             gtk::FileChooserAction::SelectFolder,
@@ -219,10 +245,10 @@ fn choose(window: &Window, pick: Pick) -> Vec<PathBuf> {
         Some(CANCEL_LABEL),
     );
     dialog.set_select_multiple(multiple);
-    if let Pick::Files = pick {
+    if let Some((name, patterns)) = pick.filter() {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some(SUBTITLES_FILTER_NAME));
-        for pattern in PICKABLE_PATTERNS {
+        filter.set_name(Some(name));
+        for pattern in patterns {
             filter.add_pattern(pattern);
         }
         dialog.add_filter(filter);
@@ -323,6 +349,25 @@ mod tests {
         ] {
             assert!(!is_project_page(link), "{link}");
         }
+    }
+
+    /// UI-20: the page asks for a picker by name, and a videos picker shows no `.srt` files.
+    #[test]
+    fn picks_are_known_by_name_and_videos_come_alone() {
+        for pick in [Pick::Files, Pick::Videos, Pick::Folders, Pick::OutputFolder] {
+            assert_eq!(Pick::from_message(pick.message()), Some(pick));
+        }
+        assert_eq!(Pick::from_message("unknown"), None);
+        let Some((_, file_patterns)) = Pick::Files.filter() else {
+            panic!("the files picker has a filter");
+        };
+        let Some((_, video_patterns)) = Pick::Videos.filter() else {
+            panic!("the videos picker has a filter");
+        };
+        assert!(file_patterns.contains(&SUBTITLES_PATTERN));
+        assert!(!video_patterns.contains(&SUBTITLES_PATTERN));
+        assert_eq!(file_patterns.len(), video_patterns.len() + 1);
+        assert_eq!(Pick::Folders.filter(), None);
     }
 
     /// Paths reach the page as JSON, so quotes and other characters cannot break the script,

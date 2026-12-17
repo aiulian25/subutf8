@@ -13,7 +13,7 @@
       <img src="icon.svg" alt="" class="app-icon" width="40" height="40" />
       <div class="app-title">
         <h1>SubUTF8</h1>
-        <p>Convert subtitle text to UTF-8 safely</p>
+        <p>Convert subtitles to UTF-8 and extract them from videos</p>
       </div>
       <button
         type="button"
@@ -48,6 +48,9 @@
             </button>
             <button type="button" id="add-folder-button" hidden>Add folder…</button>
             <button type="button" id="browse-button" class="primary-button">Browse…</button>
+            <button type="button" id="extract-button" class="extract-button">
+              <span class="icon icon-video" aria-hidden="true"></span>Extract from video…
+            </button>
           </span>
         </div>
 
@@ -79,7 +82,31 @@
             </thead>
             <tbody id="file-rows"></tbody>
           </table>
-          <p id="empty-list" class="empty-list">No files yet.</p>
+          <div id="empty-list" class="empty-guide">
+            <article class="guide-card">
+              <h3>
+                <span class="icon icon-subtitles" aria-hidden="true"></span>Convert subtitle files
+              </h3>
+              <p id="guide-files-text"></p>
+              <p class="guide-example">
+                <code>Film.srt</code> windows-1250
+                <span class="guide-arrow" aria-hidden="true">→</span>
+                <code>Film.srt</code> UTF-8
+              </p>
+            </article>
+            <article class="guide-card">
+              <h3>
+                <span class="icon icon-video" aria-hidden="true"></span>Extract subtitles from
+                videos
+              </h3>
+              <p id="guide-videos-text"></p>
+              <p class="guide-example">
+                <code>Film.mkv</code>
+                <span class="guide-arrow" aria-hidden="true">→</span>
+                <code>Film.en.srt</code> <code>Film.ro.srt</code> <code>Film.ro.forced.srt</code>
+              </p>
+            </article>
+          </div>
         </div>
       </section>
 
@@ -103,6 +130,7 @@
 
     <dialog id="browse-dialog" class="browse-dialog" aria-labelledby="browse-title">
       <h2 id="browse-title"></h2>
+      <p id="browse-intro" class="browse-intro" hidden></p>
       <div class="browse-location">
         <button
           type="button"
@@ -162,6 +190,25 @@
           <button type="button" id="browse-cancel">Cancel</button>
           <button type="button" id="browse-add-folder">Add this folder</button>
           <button type="button" id="browse-confirm" class="primary-button"></button>
+        </span>
+      </div>
+    </dialog>
+
+    <dialog id="tracks-dialog" class="app-dialog tracks-dialog" aria-labelledby="tracks-title">
+      <div class="dialog-heading">
+        <h2 id="tracks-title">Choose subtitles to extract</h2>
+        <p id="tracks-intro" class="muted"></p>
+      </div>
+      <div class="tracks-languages" role="group" aria-labelledby="tracks-languages-label">
+        <span id="tracks-languages-label" class="muted">Select by language</span>
+        <span id="tracks-language-chips" class="tracks-language-chips"></span>
+      </div>
+      <div id="tracks-list" class="tracks-list"></div>
+      <div class="dialog-footer">
+        <span id="tracks-count" class="muted"></span>
+        <span class="dialog-buttons">
+          <button type="button" id="tracks-cancel">Cancel</button>
+          <button type="button" id="tracks-confirm" class="primary-button"></button>
         </span>
       </div>
     </dialog>

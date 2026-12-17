@@ -22,10 +22,10 @@ use crate::constants::{
     HISTORY_ROUTE, IDLE_CHECK_INTERVAL, IDLE_LIMIT, INDEX_PATH, LANGUAGE_ROUTE, LANGUAGES_ROUTE,
     LOOPBACK_HOST, MAXIMUM_UPLOAD_BYTES, NO_FOLDERS_MESSAGE, NO_REFERRER, NO_SNIFF, NO_STORE,
     OPEN_ROUTE, OUTPUT_FOLDER_READ_ONLY_MESSAGE, OUTPUT_ROUTE, PREVIEW_ROUTE, QUIT_ROUTE,
-    REMOVE_ROUTE, REPAIR_ROUTE, RESTORE_DEFAULTS_ROUTE, STATE_ROUTE, THEME_ATTRIBUTE,
-    THEME_PLACEHOLDER, TOKEN_FRAGMENT, TOKEN_HEADER, UPDATE_CHECK_INTERVAL, UPDATE_CHECK_ROUTE,
-    UPDATE_DOWNLOAD_ROUTE, UPDATE_INSTALL_ROUTE, UPDATE_RESTART_ROUTE, UPLOAD_ROUTE,
-    WATCH_LOG_ROUTE,
+    REMOVE_ROUTE, REPAIR_ROUTE, RESTORE_DEFAULTS_ROUTE, STATE_ROUTE, TAKE_VIDEOS_ROUTE,
+    THEME_ATTRIBUTE, THEME_PLACEHOLDER, TOKEN_FRAGMENT, TOKEN_HEADER, UPDATE_CHECK_INTERVAL,
+    UPDATE_CHECK_ROUTE, UPDATE_DOWNLOAD_ROUTE, UPDATE_INSTALL_ROUTE, UPDATE_RESTART_ROUTE,
+    UPLOAD_ROUTE, VIDEO_TRACKS_ROUTE, WATCH_LOG_ROUTE,
 };
 use crate::defaults::{Defaults, DefaultsStore};
 use crate::history::History;
@@ -122,6 +122,8 @@ pub fn router(state: AppState) -> Router {
         .route(BROWSE_ROUTE, post(api::browse))
         .route(ADD_ROUTE, post(api::add))
         .route(OPEN_ROUTE, post(api::open))
+        .route(VIDEO_TRACKS_ROUTE, post(api::video_tracks))
+        .route(TAKE_VIDEOS_ROUTE, post(api::take_videos))
         .route(
             UPLOAD_ROUTE,
             post(api::upload).layer(DefaultBodyLimit::max(MAXIMUM_UPLOAD_BYTES)),
@@ -242,7 +244,7 @@ pub async fn run(mut settings: Settings) -> io::Result<()> {
     remove_leftovers(&settings.data_folder);
     let state = AppState::new(settings, interface.clone(), Arc::clone(&shutdown), package);
     if !files_to_open.is_empty() {
-        let _ = api::add_paths(&state, files_to_open, false).await;
+        let _ = api::open_paths(&state, files_to_open).await;
     }
     match (&interface, &state.settings.token) {
         (Some(interface), Some(token)) => {

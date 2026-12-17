@@ -1,3 +1,4 @@
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use subutf8_core::detection;
 use subutf8_core::encoding_catalog::{find_manual_choice, manual_choices};
 use subutf8_core::input_scan::{AllowedArea, SkipReason};
 use subutf8_core::language::{SubtitleLanguage, hinted_languages};
-use subutf8_core::output_naming::{dropped_file_name, split_srt_name};
+use subutf8_core::output_naming::{dropped_file_name, is_video_name_bytes, split_srt_name};
 use subutf8_core::report::Outcome;
 
 use crate::constants::{
@@ -27,17 +28,18 @@ use crate::instance;
 use crate::json_path::JsonPath;
 use crate::server::{AppState, lock};
 use crate::session::{
-    FilePreview, SessionProblem, SessionSettings, VideoReading, detect_again, gather, origin_bytes,
-    prepare, preview_file, read_file, read_videos,
+    FilePreview, SessionProblem, SessionSettings, VideoReading, detect_again, gather, list_videos,
+    origin_bytes, prepare, preview_file, read_file, read_videos,
 };
 use crate::settings::Mode;
 use crate::update::{self, Step, UpdateProblem};
 use crate::views::{
     AddedView, CandidatesView, DestinationName, HistoryEntryView, LanguagesView, ListingView,
-    PreviewView, Problem, Reason, StateExtras, StateView, UpdateView, WatchLogView, added_view,
-    candidates_view, data_problem, gathered_view, history_view, listing_view,
-    manual_choice_problem, preview_view, read_problem_description, skip_reason_problem, state_view,
-    store_problem, update_view, watch_log_view,
+    PreviewView, Problem, Reason, StateExtras, StateView, TakenVideosView, UpdateView,
+    VideoTracksView, WatchLogView, added_view, candidates_view, data_problem, gathered_view,
+    history_view, listing_view, manual_choice_problem, preview_view, read_problem_description,
+    skip_reason_problem, state_view, store_problem, taken_videos_view, update_view,
+    video_tracks_view, watch_log_view,
 };
 
 /// An error answer: the HTTP status and the reason the interface shows. The problem is boxed so
@@ -168,6 +170,12 @@ pub struct AddRequest {
     paths: Vec<JsonPath>,
     #[serde(default)]
     include_subfolders: bool,
+    /// VIDEO-10: the IDs of the tracks to take out of the chosen videos; without them, all.
+    #[serde(default)]
+    tracks: Option<Vec<u32>>,
+    /// UI-21: the row the files go below, so one addition keeps its order; without it, the top.
+    #[serde(default)]
+    after: Option<u64>,
 }
 
 pub async fn add(
@@ -175,7 +183,14 @@ pub async fn add(
     Json(request): Json<AddRequest>,
 ) -> Result<Json<AddedView>, ApiError> {
     let paths = requested_paths(request.paths)?;
-    let added = add_paths(&app, paths, request.include_subfolders).await?;
+    let added = add_paths(
+        &app,
+        paths,
+        request.include_subfolders,
+        request.tracks,
+        request.after,
+    )
+    .await?;
     Ok(Json(added))
 }
 
@@ -189,18 +204,28 @@ fn requested_paths(paths: Vec<JsonPath>) -> Result<Vec<PathBuf>, ApiError> {
 }
 
 /// Reads and classifies outside the session lock, so the interface stays responsive. Chosen
-/// videos are read there too (VIDEO-02), and Cancel stops them (VIDEO-06). The history tells
-/// SubUTF8's own outputs (SAFE-18).
+/// videos are read there too (VIDEO-02), only their chosen tracks when given (VIDEO-10), and
+/// Cancel stops them (VIDEO-06). The history tells SubUTF8's own outputs (SAFE-18). The files
+/// go to the top of the list, or below the row `after` names (UI-21).
 pub async fn add_paths(
     app: &AppState,
     paths: Vec<PathBuf>,
     include_subfolders: bool,
+    chosen: Option<Vec<u32>>,
+    after: Option<u64>,
 ) -> Result<AddedView, ApiError> {
-    let (room, memory_room, language, cancel) = {
+    let (room, memory_room, language, cancel, progress) = {
         let mut session = app.session();
         let language = session.settings.language.clone();
         let cancel = session.start_video_read();
-        (session.room_left(), session.memory_room(), language, cancel)
+        let progress = session.video_read_progress();
+        (
+            session.room_left(),
+            session.memory_room(),
+            language,
+            cancel,
+            progress,
+        )
     };
     let recorded = app.history().recorded_outputs();
     let settings = Arc::clone(&app.settings);
@@ -217,6 +242,8 @@ pub async fn add_paths(
             tools: settings.video_tools.as_ref(),
             data_folder: &settings.data_folder,
             cancel: &cancel,
+            progress: &progress,
+            chosen: chosen.as_deref(),
         };
         let videos = std::mem::take(&mut gathered.videos);
         let room_left = room.saturating_sub(gathered.prepared.len());
@@ -230,8 +257,8 @@ pub async fn add_paths(
         .into_iter()
         .chain(std::mem::take(&mut read.prepared))
         .collect();
-    let added = app.session().add(prepared);
-    Ok(gathered_view(added, gathered, read))
+    let ids = app.session().add(prepared, after);
+    Ok(gathered_view(ids, gathered, read))
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,15 +276,69 @@ pub async fn open(
         return Err(ApiError::new(StatusCode::FORBIDDEN, Reason::NotAvailable));
     };
     let paths = requested_paths(request.paths)?;
-    let added = add_paths(&app, paths, false).await?;
+    let added = open_paths(&app, paths).await?;
     interface.show();
     Ok(Json(added))
+}
+
+/// ACCESS-08 and VIDEO-10: files opened with SubUTF8 are added, while its videos wait for a page
+/// to ask which of their tracks to take out.
+pub async fn open_paths(app: &AppState, paths: Vec<PathBuf>) -> Result<AddedView, ApiError> {
+    let is_video = |path: &PathBuf| {
+        path.file_name()
+            .is_some_and(|name| is_video_name_bytes(name.as_bytes()))
+    };
+    let (videos, others): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(is_video);
+    app.session().queue_videos_to_choose(videos);
+    add_paths(app, others, false, None, None).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoTracksRequest {
+    paths: Vec<JsonPath>,
+}
+
+/// VIDEO-10: the tracks of chosen videos, listed without taking any out, so the page can ask
+/// which to take. Cancel stops the listing, as it stops reading (VIDEO-06).
+pub async fn video_tracks(
+    State(app): State<AppState>,
+    Json(request): Json<VideoTracksRequest>,
+) -> Result<Json<VideoTracksView>, ApiError> {
+    let paths = requested_paths(request.paths)?;
+    let (cancel, progress) = {
+        let mut session = app.session();
+        (session.start_video_read(), session.video_read_progress())
+    };
+    let settings = Arc::clone(&app.settings);
+    let listed = blocking(move || {
+        let reading = VideoReading {
+            tools: settings.video_tools.as_ref(),
+            data_folder: &settings.data_folder,
+            cancel: &cancel,
+            progress: &progress,
+            chosen: None,
+        };
+        list_videos(&paths, &settings.allowed_area, &reading)
+    })
+    .await;
+    app.session().finish_video_read();
+    Ok(Json(video_tracks_view(listed?)))
+}
+
+/// ACCESS-08 and VIDEO-10: the videos opened with SubUTF8, for the page that takes them first.
+pub async fn take_videos(State(app): State<AppState>) -> Json<TakenVideosView> {
+    let videos = app.session().take_videos_to_choose();
+    Json(taken_videos_view(&videos))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UploadQuery {
     name: String,
+    /// UI-21: the row the dropped file goes below, so dropped files keep their order.
+    #[serde(default)]
+    after: Option<u64>,
 }
 
 /// SAFE-15, NAME-01, NAME-07, LIMIT-01 and LIMIT-02: a dropped file stays in memory.
@@ -285,8 +366,8 @@ pub async fn upload(
     let prepared = blocking(move || prepare(origin, language.as_ref())).await?;
     let mut session = app.session();
     session.check_dropped_room(size)?;
-    let added = session.add(vec![prepared]);
-    Ok(Json(added_view(added, Vec::new(), false)))
+    let ids = session.add(vec![prepared], query.after);
+    Ok(Json(added_view(ids, Vec::new(), false)))
 }
 
 /// UI-04, ENC-22 for a garbled file, and ENC-23 with the file's language.
@@ -822,7 +903,7 @@ mod tests {
     use crate::constants::{
         ADD_ROUTE, BROWSE_ROUTE, CANCEL_ROUTE, CLEAR_ROUTE, CONVERT_ROUTE, DEFAULTS_ROUTE,
         HISTORY_ROUTE, LANGUAGES_ROUTE, MAXIMUM_UPLOAD_BYTES, RESTORE_DEFAULTS_ROUTE, STATE_ROUTE,
-        UPLOAD_ROUTE,
+        TAKE_VIDEOS_ROUTE, UPLOAD_ROUTE, VIDEO_TRACKS_ROUTE,
     };
     use crate::json_path::encode_hex;
     use crate::server::router;
@@ -835,7 +916,6 @@ mod tests {
     use serde_json::{Value, json};
     use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::Ordering;
     use subutf8_core::language::with_romanian_comma_letters;
@@ -1482,10 +1562,10 @@ mod tests {
         format!("{}\n", fixture_output(fixture))
     }
 
-    /// VIDEO-01 to VIDEO-05, VIDEO-07, NAME-12, SAFE-01, SAFE-14 and HIST-01: a chosen video's
-    /// text tracks become rows with their own language, its ASS track as SubRip; they convert to
-    /// names after the video, and are recorded with their track and output. Added again, it
-    /// keeps its rows.
+    /// VIDEO-01 to VIDEO-05, VIDEO-07, NAME-12, SAFE-01, SAFE-14, HIST-01 and UI-20: a chosen
+    /// video's text tracks become rows with their own language, its ASS track as SubRip, each
+    /// with the name Convert will write; they convert to those names, after the video, and are
+    /// recorded with their track and output. Added again, it keeps its rows.
     #[tokio::test]
     async fn video_tracks_become_rows_that_convert_to_track_names() {
         let folder = tempfile::tempdir().unwrap();
@@ -1502,11 +1582,29 @@ mod tests {
         assert_eq!(files.len(), 3);
         assert_eq!(files[0]["name"], "Film.mkv");
         assert_eq!(files[0]["language"], "ro");
-        let named = json!({ "id": 0, "name": "Română", "forced": false, "hearingImpaired": false });
+        let named = json!({
+            "id": 0,
+            "name": "Română",
+            "forced": false,
+            "hearingImpaired": false,
+            "plannedOutput": "Film.ro.srt",
+        });
         assert_eq!(files[0]["track"], named);
         assert_eq!(files[1]["track"]["forced"], true);
         assert_eq!(files[2]["track"]["from"], "ass");
         assert_eq!(files[2]["language"], "en");
+        let planned: Vec<&Value> = files
+            .iter()
+            .map(|file| &file["track"]["plannedOutput"])
+            .collect();
+        assert_eq!(
+            planned,
+            [
+                &json!("Film.ro.srt"),
+                &json!("Film.ro.forced.srt"),
+                &json!("Film.en.srt")
+            ]
+        );
 
         call(&app, Method::POST, &route(CONVERT_ROUTE), None).await;
         wait_for_conversion(&app).await;
@@ -1530,6 +1628,73 @@ mod tests {
         assert_eq!(again["added"], 3);
         let (_, relisted) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
         assert_eq!(relisted["files"].as_array().unwrap().len(), 3);
+    }
+
+    /// VIDEO-10: a chosen video's tracks are listed without taking any out, and adding it with
+    /// some of their IDs gives rows for those alone. A file that is no video, and one outside the
+    /// allowed area, say why they offer none.
+    #[tokio::test]
+    async fn chosen_tracks_alone_become_rows() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let video = mixed_video(folder.path());
+        let subtitles = folder.path().join("notes.srt");
+        fs::copy(fixture_source("utf8-romanian"), &subtitles).unwrap();
+        let elsewhere = outside.path().join("Elsewhere.mkv");
+        fs::copy(&video, &elsewhere).unwrap();
+        let app = test_app(folder.path(), folder.path());
+        let request = json!({ "paths": [video, subtitles, elsewhere] });
+        let (status, listed) = post(&app, VIDEO_TRACKS_ROUTE, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let videos = listed["videos"].as_array().unwrap();
+        let ids: Vec<&Value> = videos[0]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|track| &track["id"])
+            .collect();
+        assert_eq!(ids, [&json!(0), &json!(1), &json!(2)]);
+        assert_eq!(videos[0]["tracks"][1]["language"], "ro");
+        assert_eq!(videos[0]["tracks"][1]["forced"], true);
+        assert_eq!(videos[0]["tracks"][2]["from"], "ass");
+        assert_eq!(videos[0]["leftOutTracks"], json!([]));
+        assert_eq!(videos[1]["problem"]["reason"], "not-a-video");
+        assert_eq!(videos[2]["problem"]["reason"], "outside-allowed-area");
+        let (_, state) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        assert_eq!(state["files"], json!([]));
+
+        let chosen = json!({ "paths": [video], "tracks": [2] });
+        let (_, added) = post(&app, ADD_ROUTE, chosen).await;
+        assert_eq!(added["added"], 1);
+        assert_eq!(added["ids"].as_array().unwrap().len(), 1);
+        let (_, state) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        assert_eq!(state["files"].as_array().unwrap().len(), 1);
+        assert_eq!(state["files"][0]["track"]["id"], 2);
+    }
+
+    /// ACCESS-08 and VIDEO-10: a video opened with SubUTF8 waits for a page to ask which tracks
+    /// to take out, and only one page takes it; other opened files are added at once.
+    #[tokio::test]
+    async fn opened_videos_wait_for_a_choice() {
+        let folder = tempfile::tempdir().unwrap();
+        let video = mixed_video(folder.path());
+        let subtitles = folder.path().join("notes.srt");
+        fs::copy(fixture_source("utf8-romanian"), &subtitles).unwrap();
+        let state = test_state(folder.path(), folder.path());
+        let app = router(state.clone());
+        let opened = open_paths(&state, vec![video.clone(), subtitles])
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(&opened).unwrap()["added"], 1);
+        let (_, listed) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        assert_eq!(listed["videosToChoose"], 1);
+        assert_eq!(listed["files"].as_array().unwrap().len(), 1);
+        let (_, taken) = post(&app, TAKE_VIDEOS_ROUTE, json!({})).await;
+        assert_eq!(taken["paths"], json!([video]));
+        let (_, again) = post(&app, TAKE_VIDEOS_ROUTE, json!({})).await;
+        assert_eq!(again["paths"], json!([]));
+        let (_, listed) = call(&app, Method::GET, &route(STATE_ROUTE), None).await;
+        assert_eq!(listed["videosToChoose"], 0);
     }
 
     /// ENC-22 for a track: one muxed with the wrong character set is repaired like a garbled file.

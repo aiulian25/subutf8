@@ -12,21 +12,28 @@ import {
   NATIVE_PICKS,
   NETWORK_FAILURE_STATUS,
   PAYLOAD_TOO_LARGE_STATUS,
+  REASON_MESSAGES,
   REASONS,
   SEARCH_KEY,
   SRT_EXTENSION,
   PICKED_CALLBACK,
   STATUSES,
   TEXT,
+  TRACK_SELECTIONS,
   UNAUTHORIZED_STATUS,
   UPDATE_STEPS,
 } from "./constants.js";
 import {
   applyTheme,
   dialogElements,
+  primaryLanguage,
+  renderChosenTracks,
+  renderTrackChoice,
   renderUpdateBanner,
   setUpDialogs,
   setUpLanguageList,
+  trackKey,
+  tracksByLanguage,
 } from "./dialogs.js";
 import { openSearch, setUpSearch } from "./search.js";
 import { Selection } from "./selection.js";
@@ -58,8 +65,10 @@ import {
   saveFile,
   setDragging,
   showBrowsePath,
+  showFileRow,
   showListMessage,
   showNotice,
+  shownEntries,
 } from "./view.js";
 
 const model = {
@@ -81,6 +90,13 @@ const model = {
   // VIDEO-06: the chosen videos being read, one per request: which one, of how many, and
   // whether Cancel was pressed.
   videoRead: null,
+  // VIDEO-10: the choice of tracks being made: the listed videos, the keys of the ticked tracks,
+  // and what to do with the answer.
+  trackChoice: null,
+  // VIDEO-10: the languages chosen last time in this tab, ticked again next time.
+  lastTrackLanguages: new Set(),
+  // ACCESS-08: a page is taking the videos opened with SubUTF8.
+  isTakingVideos: false,
 };
 
 function newBrowse(mode, onFolderChosen) {
@@ -184,6 +200,9 @@ async function refresh() {
     model.app = await api.state();
     render();
     await refreshPreview();
+    if (model.app.videosToChoose > 0) {
+      takeOpenedVideos();
+    }
   } catch (error) {
     if (handleFailure(error)) {
       return;
@@ -203,7 +222,8 @@ function render() {
   }
   renderFiles(app.files, selection, isBusy());
   renderMode(app.mode, app.windowOpen, hasNativePicker());
-  renderProgress(app.files, app.conversion, model.videoRead, canDownload());
+  const videoRead = model.videoRead && { ...model.videoRead, percent: app.videoReadPercent };
+  renderProgress(app.files, app.conversion, videoRead, canDownload());
   renderWriteSkipped(app.files, app.defaults, isBusy());
   renderUpdateBanner(app.update, model.isBannerDismissed);
   if (app.mode === MODES.container && app.roots.length === 0) {
@@ -256,6 +276,7 @@ async function refreshPreview() {
     agreeingCount: agreeingFiles(file).length,
     repairTargets: repairTargets().length,
     canDownload: canDownload(),
+    destination: model.app.defaults.destination,
   });
 }
 
@@ -305,12 +326,13 @@ async function perform(action) {
   await refresh();
 }
 
-function reportAdded(result) {
+// UI-20: what each video gave comes first, so the line starts with the video mark.
+function reportAdded(result, extracted = []) {
   if (!result) {
     return;
   }
   const [first] = result.skipped;
-  const messages = [];
+  const messages = [...extracted];
   if (first) {
     messages.push(
       fill(TEXT.addSkipped, {
@@ -332,7 +354,27 @@ function reportAdded(result) {
   if (result.added === 0 && messages.length === 0) {
     messages.push(TEXT.nothingAdded);
   }
-  showListMessage(messages.join(" "));
+  showListMessage(messages.join(" "), extracted.length > 0);
+}
+
+// UI-20: how many subtitle tracks each video gave, and where Convert will write them.
+function extractedMessages(videoResults) {
+  const toOutput = model.app.defaults.destination === DESTINATIONS.outputFolder;
+  return videoResults
+    .filter((result) => result.added > 0)
+    .map((result) =>
+      fill(extractedTemplate(result.added, toOutput), {
+        name: fileName(result.video),
+        count: result.added,
+      }),
+    );
+}
+
+function extractedTemplate(count, toOutput) {
+  if (toOutput) {
+    return count === 1 ? TEXT.trackExtractedToOutput : TEXT.tracksExtractedToOutput;
+  }
+  return count === 1 ? TEXT.trackExtractedBeside : TEXT.tracksExtractedBeside;
 }
 
 // VIDEO-03: a video's tracks that are not SRT are named by kind, once per video; a track too
@@ -378,20 +420,23 @@ function isVideoPath(path) {
 }
 
 // VIDEO-06: chosen videos are read one per request, so the bar can say which one is being read;
-// Cancel stops the one being read and those after it.
-async function readVideos(videos) {
+// Cancel stops the one being read and those after it. Each takes out its chosen tracks, or all
+// when there was nothing to choose; the choice already showed what a video leaves out (VIDEO-10).
+async function readVideos(choices, addition) {
   const results = [];
-  const reading = { name: "", current: 0, total: videos.length, isCancelled: false };
+  const reading = { name: "", current: 0, total: choices.length, isCancelled: false };
   model.videoRead = reading;
   try {
-    for (const video of videos) {
+    for (const { video, tracks } of choices) {
       if (reading.isCancelled) {
         break;
       }
       reading.current += 1;
       reading.name = fileName(video);
       await refresh();
-      results.push(await api.add([video], false));
+      const result = await api.add([video], false, tracks ?? undefined, addition.last);
+      noteAdded(addition, result);
+      results.push({ ...result, video, leftOutTracks: tracks ? [] : result.leftOutTracks });
     }
   } finally {
     model.videoRead = null;
@@ -399,17 +444,229 @@ async function readVideos(videos) {
   return results;
 }
 
+// VIDEO-10: before any track is read, the chosen videos are asked which tracks they hold. When
+// one holds more than one, the person ticks the tracks to take out. Resolves to the videos to
+// read, each with the IDs of its ticked tracks, or with null to take every track, as when there
+// was nothing to choose; a video with nothing ticked is not read.
+async function chooseTracks(videos) {
+  if (videos.length === 0) {
+    return [];
+  }
+  const listed = await listTracks(videos);
+  if (!listed) {
+    return [];
+  }
+  if (!listed.some((video) => video.tracks.length > 1)) {
+    return videos.map((video) => ({ video, tracks: null }));
+  }
+  const chosen = await askForTracks(listed);
+  if (!chosen) {
+    return [];
+  }
+  return listed
+    .map((video, index) => ({ video: video.path, tracks: chosenIds(video, index, chosen) }))
+    .filter(({ tracks }) => tracks === null || tracks.length > 0);
+}
+
+// A video that offers no track is still read, so the list says why it gave none.
+function chosenIds(video, index, chosen) {
+  if (video.tracks.length === 0) {
+    return null;
+  }
+  return video.tracks.filter((track) => chosen.has(trackKey(index, track.id))).map(({ id }) => id);
+}
+
+// VIDEO-10: listing is quick but reads each video's start and index, so the bar says so and
+// Cancel stops it.
+async function listTracks(videos) {
+  const listing = {
+    name: fileName(videos[0]),
+    current: 1,
+    total: videos.length,
+    isCancelled: false,
+    isListing: true,
+  };
+  model.videoRead = listing;
+  try {
+    await refresh();
+    const { videos: listed } = await api.videoTracks(videos);
+    return listing.isCancelled ? null : listed;
+  } finally {
+    model.videoRead = null;
+  }
+}
+
+// VIDEO-10: the tracks in the saved subtitle language, and in the languages chosen last time,
+// start ticked.
+function askForTracks(listed) {
+  const languages = new Set(
+    [primaryLanguage(model.app.defaults.language), ...model.lastTrackLanguages].filter(Boolean),
+  );
+  const chosen = new Set();
+  for (const [language, keys] of tracksByLanguage(listed)) {
+    if (languages.has(language)) {
+      keys.forEach((key) => chosen.add(key));
+    }
+  }
+  const videos = listed.map((video) => ({ ...video, notes: videoNotes(video) }));
+  return new Promise((resolve) => {
+    model.trackChoice = { videos, chosen, resolve };
+    renderTrackChoice(model.trackChoice);
+    dialogElements.tracksDialog.showModal();
+  });
+}
+
+// VIDEO-10: why a video offers no track, and what it leaves out.
+function videoNotes(video) {
+  if (video.problem) {
+    return [problemText(video.problem)];
+  }
+  const notes = leftOutMessages(video.leftOutTracks);
+  if (video.tracks.length === 0 && notes.length === 0) {
+    return [REASON_MESSAGES[REASONS.noSubripTracks]];
+  }
+  return notes;
+}
+
+function finishTrackChoice(isConfirmed) {
+  const choice = model.trackChoice;
+  if (!choice) {
+    return;
+  }
+  model.trackChoice = null;
+  dialogElements.tracksDialog.close();
+  if (isConfirmed) {
+    model.lastTrackLanguages = chosenLanguages(choice);
+  }
+  choice.resolve(isConfirmed ? choice.chosen : null);
+}
+
+function chosenLanguages({ videos, chosen }) {
+  const languages = new Set();
+  for (const [language, keys] of tracksByLanguage(videos)) {
+    if (language && keys.some((key) => chosen.has(key))) {
+      languages.add(language);
+    }
+  }
+  return languages;
+}
+
+// VIDEO-10: a language's button ticks all its tracks, or clears them when all are ticked.
+function chooseByButton(button) {
+  const choice = model.trackChoice;
+  const groups = tracksByLanguage(choice.videos);
+  if (button.dataset.select === TRACK_SELECTIONS.all) {
+    choice.chosen = new Set([...groups.values()].flat());
+    return;
+  }
+  if (button.dataset.select === TRACK_SELECTIONS.none) {
+    choice.chosen = new Set();
+    return;
+  }
+  const keys = groups.get(button.dataset.language) ?? [];
+  const isAllChosen = keys.every((key) => choice.chosen.has(key));
+  for (const key of keys) {
+    if (isAllChosen) {
+      choice.chosen.delete(key);
+      continue;
+    }
+    choice.chosen.add(key);
+  }
+}
+
+function bindTrackChoice() {
+  const { tracksDialog, tracksList, tracksLanguageChips, tracksCancel, tracksConfirm } =
+    dialogElements;
+  tracksList.addEventListener("change", (event) => {
+    const key = event.target.dataset.key;
+    if (!key || !model.trackChoice) {
+      return;
+    }
+    if (event.target.checked) {
+      model.trackChoice.chosen.add(key);
+    } else {
+      model.trackChoice.chosen.delete(key);
+    }
+    renderChosenTracks(model.trackChoice);
+  });
+  tracksLanguageChips.addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (!button || !model.trackChoice) {
+      return;
+    }
+    chooseByButton(button);
+    renderChosenTracks(model.trackChoice);
+  });
+  tracksCancel.addEventListener("click", () => finishTrackChoice(false));
+  tracksConfirm.addEventListener("click", () => finishTrackChoice(true));
+  // Escape, or the dialog closing any other way, cancels the choice.
+  tracksDialog.addEventListener("close", () => finishTrackChoice(false));
+}
+
+// ACCESS-08 and VIDEO-10: videos opened with SubUTF8 go through the same choice of tracks; only
+// one page takes them, while it is free to ask.
+async function takeOpenedVideos() {
+  if (isBusy() || model.trackChoice || model.isTakingVideos) {
+    return;
+  }
+  model.isTakingVideos = true;
+  try {
+    const { paths } = await api.takeVideos();
+    if (paths.length > 0) {
+      await addPaths(paths, false);
+    }
+  } catch (error) {
+    handleFailure(error);
+  } finally {
+    model.isTakingVideos = false;
+  }
+}
+
+// UI-21: the rows one addition brings, first and last. Each request of the addition goes
+// below the one before, so the addition keeps its order at the top of the list.
+function newAddition() {
+  return { first: undefined, last: undefined };
+}
+
+function noteAdded(addition, result) {
+  const ids = result.ids ?? [];
+  if (ids.length === 0) {
+    return;
+  }
+  addition.first ??= ids[0];
+  addition.last = ids.at(-1);
+}
+
+// UI-21: once an addition is listed, its first row is selected and in view, at the top.
+function showAdded(addition) {
+  if (addition.first === undefined || !fileIds().includes(addition.first)) {
+    return;
+  }
+  model.selection.selectOnly(addition.first);
+  render();
+  showFileRow(addition.first);
+  refreshPreview();
+}
+
 async function addPaths(paths, includeSubfolders) {
   const videos = paths.filter(isVideoPath);
   const otherPaths = paths.filter((path) => !isVideoPath(path));
+  const addition = newAddition();
   await perform(async () => {
     const results = [];
     if (otherPaths.length > 0) {
-      results.push(await api.add(otherPaths, includeSubfolders));
+      const result = await api.add(otherPaths, includeSubfolders);
+      noteAdded(addition, result);
+      results.push(result);
     }
-    results.push(...(await readVideos(videos)));
-    reportAdded(mergedResults(results));
+    const videoResults = await readVideos(await chooseTracks(videos), addition);
+    results.push(...videoResults);
+    if (results.length === 0) {
+      return;
+    }
+    reportAdded(mergedResults(results), extractedMessages(videoResults));
   });
+  showAdded(addition);
 }
 
 // Dropped into a browser, files arrive as contents only (SAFE-15): folders are walked in the
@@ -453,10 +710,11 @@ async function uploadFiles(files) {
   if (skippedCount > 0) {
     messages.push(fill(TEXT.notSrtDropped, { count: skippedCount }));
   }
+  const addition = newAddition();
   for (const [index, file] of srtFiles.entries()) {
     showListMessage(fill(TEXT.uploading, { current: index + 1, total: srtFiles.length }));
     try {
-      await api.upload(file);
+      noteAdded(addition, await api.upload(file, addition.last));
     } catch (error) {
       if (handleFailure(error)) {
         return;
@@ -470,6 +728,7 @@ async function uploadFiles(files) {
   }
   showListMessage(messages.join(" "));
   await refresh();
+  showAdded(addition);
 }
 
 // Everything the drop carries must be read before the first pause, while the browser still
@@ -666,17 +925,20 @@ function browsePaths() {
   if (!listing) {
     return [];
   }
-  const shown = (name) => name.toLowerCase().includes(filter.toLowerCase());
-  const isFileMode = mode === BROWSE_MODES.files;
-  const names = isFileMode ? [...listing.folders, ...listing.files] : listing.folders;
-  const paths = names.filter(shown).map((name) => joinPath(listing.path, name));
-  if (!isFileMode) {
-    return paths;
-  }
-  const rawKeys = listing.rawFiles
-    .filter(({ display }) => shown(display))
-    .map(({ hex }) => BROWSE_RAW_KEY_PREFIX + hex);
+  const { folders, files, rawFiles } = shownEntries(listing, mode, filter);
+  const paths = [...folders, ...files].map((name) => joinPath(listing.path, name));
+  const rawKeys = rawFiles.map(({ hex }) => BROWSE_RAW_KEY_PREFIX + hex);
   return [...paths, ...rawKeys];
+}
+
+// UI-20: Browse for videos opens folders but never picks them, as adding a folder never reads
+// its videos (VIDEO-01).
+function dropPickedFolders() {
+  const { mode, selection, folders } = model.browse;
+  if (mode !== BROWSE_MODES.videos) {
+    return;
+  }
+  selection.selected = new Set([...selection.selected].filter((key) => !folders.has(key)));
 }
 
 // NAME-11: a file whose name is not UTF-8 is added by its path's bytes.
@@ -795,14 +1057,14 @@ function activate(path) {
     browseTo(path);
     return;
   }
-  if (mode === BROWSE_MODES.files) {
+  if (mode !== BROWSE_MODES.folder) {
     confirmBrowse();
   }
 }
 
 // In folder mode only one folder can be picked, so modifier keys are ignored.
 function selectionEvent(event) {
-  if (model.browse.mode === BROWSE_MODES.files) {
+  if (model.browse.mode !== BROWSE_MODES.folder) {
     return event;
   }
   return { key: event.key, ctrlKey: false, metaKey: false, shiftKey: false };
@@ -814,6 +1076,7 @@ function bindBrowseList() {
     const path = event.target.closest("[data-key]")?.dataset.key;
     if (path) {
       model.browse.selection.click(path, browsePaths(), selectionEvent(event));
+      dropPickedFolders();
       showBrowseSelection();
     }
   });
@@ -837,6 +1100,7 @@ function bindBrowseList() {
     }
     if (selection.press(browsePaths(), selectionEvent(event))) {
       event.preventDefault();
+      dropPickedFolders();
       showBrowseSelection();
     }
   });
@@ -886,10 +1150,20 @@ function chooseFolder(startPath, onFolderChosen) {
   openBrowse(BROWSE_MODES.folder, startPath, onFolderChosen);
 }
 
+// UI-20: the window opens the system's picker on videos only; a browser opens Browse on them.
+function extractFromVideo() {
+  if (hasNativePicker()) {
+    window.ipc.postMessage(NATIVE_PICKS.videos);
+    return;
+  }
+  openBrowse(BROWSE_MODES.videos, model.app?.browseStart);
+}
+
 function bindBrowseDialog() {
   elements.browseButton.addEventListener("click", () =>
     openBrowse(BROWSE_MODES.files, model.app?.browseStart),
   );
+  elements.extractButton.addEventListener("click", extractFromVideo);
   elements.browseCrumbs.addEventListener("click", (event) => {
     const path = event.target.closest("[data-path]")?.dataset.path;
     if (path) {
@@ -1045,7 +1319,10 @@ async function start() {
   bindFileTable();
   bindPreview();
   bindBrowseDialog();
+  bindTrackChoice();
   bindDragAndDrop();
+  // ACCESS-08: a window raised by a second launch looks for the videos it was handed at once.
+  window.addEventListener("focus", () => refresh());
   bindControls();
   bindDialogs();
   try {

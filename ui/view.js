@@ -5,6 +5,7 @@ import {
   DOWNLOAD_ADDRESS_LIFETIME_MILLISECONDS,
   MODES,
   PATH_SEPARATOR,
+  PERCENT,
   PICTURE_FORMATS,
   PLACEHOLDER_PATTERN,
   SHORT_PATH_PARTS,
@@ -31,11 +32,14 @@ export const elements = {
   dropTitle: document.getElementById("drop-title"),
   dropHint: document.getElementById("drop-hint"),
   browseButton: document.getElementById("browse-button"),
+  extractButton: document.getElementById("extract-button"),
   clearButton: document.getElementById("clear-button"),
   listMessage: document.getElementById("list-message"),
   writeSkippedButton: document.getElementById("write-skipped-button"),
   fileRows: document.getElementById("file-rows"),
   emptyList: document.getElementById("empty-list"),
+  guideFilesText: document.getElementById("guide-files-text"),
+  guideVideosText: document.getElementById("guide-videos-text"),
   previewBody: document.getElementById("preview-body"),
   progress: document.getElementById("progress"),
   summary: document.getElementById("summary"),
@@ -44,6 +48,7 @@ export const elements = {
   convertButton: document.getElementById("convert-button"),
   browseDialog: document.getElementById("browse-dialog"),
   browseTitle: document.getElementById("browse-title"),
+  browseIntro: document.getElementById("browse-intro"),
   browseUp: document.getElementById("browse-up"),
   browsePath: document.getElementById("browse-path"),
   browseCrumbs: document.getElementById("browse-crumbs"),
@@ -112,7 +117,7 @@ export function isVideoName(name) {
 
 // VIDEO-03 and VIDEO-07: which track of its video a row is, as "Track 2 · Română · forced", and
 // the format it was converted from.
-function trackText(track) {
+export function trackText(track) {
   const parts = [
     fill(TEXT.trackLabel, { id: track.id }),
     track.name,
@@ -173,19 +178,28 @@ export function disableControls() {
   }
 }
 
-export function showListMessage(message) {
+// UI-20: a message that starts with what a video gave carries the video mark.
+export function showListMessage(message, isExtraction = false) {
   elements.listMessage.textContent = message;
   elements.listMessage.hidden = !message;
+  elements.listMessage.classList.toggle("extract-message", isExtraction);
 }
 
 // UI-11: in the app's own window, closing the window quits, so Quit shows only in a browser.
 // Files dropped onto the window keep their folders; a browser only hands over their contents,
 // which is why only the window takes videos (VIDEO-01). The window opens the system's file
-// picker; a browser uses the app's own Browse view.
+// picker; a browser uses the app's own Browse view. The wording follows the page's own place, so
+// a browser tab beside the open window does not offer to take dropped videos (UI-20).
 export function renderMode(mode, windowOpen, hasNativePicker) {
   elements.quitButton.hidden = mode !== MODES.desktop || windowOpen;
   elements.dropTitle.textContent = hasNativePicker ? TEXT.dropTitleWindow : TEXT.dropTitleBrowser;
-  elements.dropHint.textContent = windowOpen ? TEXT.dropHintWindow : TEXT.dropHintBrowser;
+  elements.dropHint.textContent = hasNativePicker ? TEXT.dropHintWindow : TEXT.dropHintBrowser;
+  elements.guideFilesText.textContent = hasNativePicker
+    ? TEXT.guideFilesWindow
+    : TEXT.guideFilesBrowser;
+  elements.guideVideosText.textContent = hasNativePicker
+    ? TEXT.guideVideosWindow
+    : TEXT.guideVideosBrowser;
   elements.addFilesButton.hidden = !hasNativePicker;
   elements.addFolderButton.hidden = !hasNativePicker;
   elements.browseButton.hidden = hasNativePicker;
@@ -208,8 +222,11 @@ function fileRow(file, isSelected, isFocused, isBusy) {
     name.append(create("span", "language-badge", file.language));
   }
   nameCell.append(name);
+  // UI-20: a video's track carries the video mark, so it never reads as the video itself.
   if (file.track) {
-    nameCell.append(create("div", "file-track", trackText(file.track)));
+    const track = create("div", "file-track from-video");
+    track.append(videoIcon(), trackText(file.track));
+    nameCell.append(track);
   }
   if (file.folder) {
     nameCell.append(pathLabel("file-folder", file.folder));
@@ -285,6 +302,11 @@ export function focusFileRow(id) {
   row?.scrollIntoView({ block: "nearest" });
 }
 
+// UI-21: brings a row into view without moving the focus.
+export function showFileRow(id) {
+  renderedRows.get(id)?.row.scrollIntoView({ block: "nearest" });
+}
+
 function countBy(files) {
   const counts = new Map();
   for (const file of files) {
@@ -308,7 +330,7 @@ export function renderProgress(files, conversion, videoRead, canDownload) {
   elements.convertButton.disabled = isBusy || pendingCount === 0;
   elements.clearButton.disabled = isBusy || files.length === 0;
   if (videoRead) {
-    showProgress(videoRead.current - 1, videoRead.total, fill(TEXT.readingVideo, videoRead));
+    showVideoRead(videoRead);
     return;
   }
   if (conversion) {
@@ -331,6 +353,21 @@ function showProgress(done, total, text) {
   elements.progress.max = Math.max(total, 1);
   elements.progress.value = done;
   elements.summary.textContent = text;
+}
+
+// VIDEO-06: the bar moves through the video being read once its progress is known. At 100 its
+// tracks are out, and only OCR may still be reading pictures. Before that, the chosen videos
+// are asked which tracks they hold (VIDEO-10).
+function showVideoRead(videoRead) {
+  if (videoRead.isListing) {
+    const listing = videoRead.total > 1 ? TEXT.listingTracksMany : TEXT.listingTracks;
+    showProgress(0, videoRead.total, fill(listing, videoRead));
+    return;
+  }
+  const isMeasured = videoRead.percent > 0 && videoRead.percent < PERCENT;
+  const template = isMeasured ? TEXT.readingVideoPercent : TEXT.readingVideo;
+  const share = isMeasured ? videoRead.percent / PERCENT : 0;
+  showProgress(videoRead.current - 1 + share, videoRead.total, fill(template, videoRead));
 }
 
 // UI-18: browsed files skipped because their folder is read-only can go to the output folder;
@@ -375,6 +412,9 @@ export function renderPreview(file, preview, choice) {
   parts.push(statusLine);
   if (file.problem) {
     parts.push(create("p", `problem problem-${file.status}`, problemText(file.problem)));
+  }
+  if (file.track && !file.output) {
+    parts.push(extractedNote(file, choice.destination));
   }
   if (file.output) {
     parts.push(create("p", "path", fill(TEXT.writtenTo, { path: file.output })));
@@ -426,6 +466,26 @@ export function renderPreview(file, preview, choice) {
     parts.push(create("p", "muted", TEXT.nothingToPreview));
   }
   elements.previewBody.replaceChildren(...parts);
+}
+
+// UI-20: the video a track comes from, the file Convert will write, and that the video stays.
+function extractedNote(file, destination) {
+  const template =
+    destination === DESTINATIONS.outputFolder
+      ? TEXT.extractedNoteToOutput
+      : TEXT.extractedNoteBeside;
+  const note = create("p", "extract-note");
+  note.append(
+    videoIcon(),
+    create("span", "", fill(template, { video: file.name, output: file.track.plannedOutput })),
+  );
+  return note;
+}
+
+export function videoIcon() {
+  const icon = create("span", "icon icon-video");
+  icon.setAttribute("aria-hidden", "true");
+  return icon;
 }
 
 // UI-16: the file's own subtitle language; left empty, the file follows Settings.
@@ -600,12 +660,40 @@ function renderCrumbs(path, roots) {
   elements.browseCrumbs.replaceChildren(...items);
 }
 
+const BROWSE_TITLES = {
+  [BROWSE_MODES.files]: TEXT.browseFilesTitle,
+  [BROWSE_MODES.videos]: TEXT.browseVideosTitle,
+  [BROWSE_MODES.folder]: TEXT.browseFolderTitle,
+};
+
+// Browse picks files in "files" mode, only videos in "videos" mode (UI-20), and one folder in
+// "folder" mode.
+function picksFiles(mode) {
+  return mode !== BROWSE_MODES.folder;
+}
+
+// The entries Browse shows for its mode, matching the filter: folders, files, and files whose
+// names are not UTF-8 (NAME-11). The videos mode shows only videos among the files (UI-20).
+export function shownEntries(listing, mode, filter) {
+  const shown = (name) => name.toLowerCase().includes(filter.toLowerCase());
+  const fitsMode = (name) => mode !== BROWSE_MODES.videos || isVideoName(name);
+  const isPicked = (name) => picksFiles(mode) && fitsMode(name) && shown(name);
+  return {
+    folders: (listing?.folders ?? []).filter(shown),
+    files: (listing?.files ?? []).filter(isPicked),
+    rawFiles: (listing?.rawFiles ?? []).filter(({ display }) => isPicked(display)),
+  };
+}
+
 export function renderBrowse(listing, mode, selection, shortcuts, message, filter, roots) {
   const isFileMode = mode === BROWSE_MODES.files;
-  elements.browseTitle.textContent = isFileMode ? TEXT.browseFilesTitle : TEXT.browseFolderTitle;
+  const isVideoMode = mode === BROWSE_MODES.videos;
+  elements.browseTitle.textContent = BROWSE_TITLES[mode];
+  elements.browseIntro.textContent = TEXT.browseVideosIntro;
+  elements.browseIntro.hidden = !isVideoMode;
   elements.browseAddFolder.hidden = !isFileMode;
   elements.subfoldersLabel.hidden = !isFileMode;
-  elements.browseEntries.setAttribute("aria-multiselectable", String(isFileMode));
+  elements.browseEntries.setAttribute("aria-multiselectable", String(picksFiles(mode)));
   showBrowsePath(listing?.path ?? "");
   elements.browseEntries.dataset.path = listing?.path ?? "";
   elements.browseUp.disabled = !listing?.parent;
@@ -624,13 +712,8 @@ export function renderBrowse(listing, mode, selection, shortcuts, message, filte
     }),
   );
 
-  const shown = (name) => name.toLowerCase().includes(filter.toLowerCase());
-  const folders = (listing?.folders ?? []).filter(shown);
-  const files = isFileMode ? (listing?.files ?? []).filter(shown) : [];
   // NAME-11: names that are not UTF-8 show as far as they read, and are added by their bytes.
-  const rawFiles = isFileMode
-    ? (listing?.rawFiles ?? []).filter(({ display }) => shown(display))
-    : [];
+  const { folders, files, rawFiles } = shownEntries(listing, mode, filter);
   browseRows.clear();
   elements.browseEntries.replaceChildren(
     ...folders.map((name) => browseEntry(name, joinPath(listing.path, name), true)),
@@ -639,9 +722,10 @@ export function renderBrowse(listing, mode, selection, shortcuts, message, filte
   );
 
   const isEmpty = listing && folders.length + files.length + rawFiles.length === 0;
+  const emptyNote = isVideoMode ? TEXT.emptyVideoFolder : TEXT.emptyFolder;
   const notes = [
     message,
-    isEmpty ? TEXT.emptyFolder : "",
+    isEmpty ? emptyNote : "",
     listing?.isTruncated ? TEXT.truncatedFolder : "",
   ];
   elements.browseMessage.textContent = notes.filter(Boolean).join(" ");
@@ -670,20 +754,30 @@ function browseKind(name, isFolder) {
 
 // Selection changes only touch the rows' state, so large folders stay quick.
 export function renderBrowseSelection(mode, selection) {
-  const isFileMode = mode === BROWSE_MODES.files;
   const focusKey = selection.focus ?? browseRows.keys().next().value;
   for (const [path, row] of browseRows) {
     row.setAttribute("aria-selected", String(selection.has(path)));
     row.tabIndex = path === focusKey ? 0 : -1;
   }
   const count = selection.size;
-  elements.browseConfirm.textContent = isFileMode
-    ? fill(count > 0 ? TEXT.addSelectedCount : TEXT.addSelected, { count })
-    : TEXT.useThisFolder;
-  elements.browseConfirm.disabled = isFileMode && count === 0;
+  elements.browseConfirm.textContent = confirmText(mode, count);
+  elements.browseConfirm.disabled = picksFiles(mode) && count === 0;
   elements.browseTrayText.textContent =
     count > 0 ? fill(TEXT.selectedCount, { count }) : TEXT.nothingSelected;
-  elements.browseClearSelection.hidden = !isFileMode || count === 0;
+  elements.browseClearSelection.hidden = !picksFiles(mode) || count === 0;
+}
+
+function confirmText(mode, count) {
+  if (mode === BROWSE_MODES.folder) {
+    return TEXT.useThisFolder;
+  }
+  if (mode === BROWSE_MODES.files) {
+    return fill(count > 0 ? TEXT.addSelectedCount : TEXT.addSelected, { count });
+  }
+  if (count === 0) {
+    return TEXT.extractSelected;
+  }
+  return count === 1 ? TEXT.extractOneSelected : fill(TEXT.extractSelectedCount, { count });
 }
 
 // A folder being typed is never overwritten by a listing that arrives meanwhile.

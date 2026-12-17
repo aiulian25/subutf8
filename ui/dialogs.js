@@ -6,6 +6,7 @@ import {
   NAME_ONLY_LANGUAGES,
   PACKAGES,
   PERCENT,
+  PICTURE_FORMATS,
   REASONS,
   RELEASES_PAGE,
   ROMANIAN_LANGUAGE,
@@ -18,10 +19,21 @@ import {
   TEXT,
   THEME_OPTIONS,
   TIME_SEPARATOR,
+  TRACK_SELECTIONS,
   UPDATE_STEPS,
   UPDATE_TEXT,
 } from "./constants.js";
-import { create, fileName, fill, fillSelect, problemText, shortPath, statusBadge } from "./view.js";
+import {
+  create,
+  fileName,
+  fill,
+  fillSelect,
+  problemText,
+  shortPath,
+  statusBadge,
+  trackText,
+  videoIcon,
+} from "./view.js";
 
 // The Settings and Search dialogs and the update banner. As on the main page (UI-03), names,
 // paths and messages go through textContent, never through markup.
@@ -65,6 +77,13 @@ export const dialogElements = {
   searchDialog: document.getElementById("search-dialog"),
   searchInput: document.getElementById("search-input"),
   searchResults: document.getElementById("search-results"),
+  tracksDialog: document.getElementById("tracks-dialog"),
+  tracksIntro: document.getElementById("tracks-intro"),
+  tracksLanguageChips: document.getElementById("tracks-language-chips"),
+  tracksList: document.getElementById("tracks-list"),
+  tracksCount: document.getElementById("tracks-count"),
+  tracksCancel: document.getElementById("tracks-cancel"),
+  tracksConfirm: document.getElementById("tracks-confirm"),
 };
 
 // Actions the update card offers; settings.js acts on them.
@@ -490,4 +509,117 @@ function searchResult(result) {
 
 export function searchResultButtons() {
   return [...dialogElements.searchResults.querySelectorAll("button.search-result")];
+}
+
+// VIDEO-10: a track is known by its video's place in the choice and its ID in that video.
+export function trackKey(videoIndex, trackId) {
+  return `${videoIndex}:${trackId}`;
+}
+
+// VIDEO-10: languages are matched by their language alone, so `pt` takes `pt-BR` and `pt-PT`; a
+// track without one goes with the others that have none.
+export function primaryLanguage(tag) {
+  return (tag ?? "").split(LANGUAGE_SUBTAG_SEPARATOR)[0].toLowerCase();
+}
+
+// VIDEO-10: the keys of the offered tracks, by language, in the order they first appear.
+export function tracksByLanguage(videos) {
+  const groups = new Map();
+  videos.forEach((video, index) => {
+    for (const track of video.tracks) {
+      const language = primaryLanguage(track.language);
+      groups.set(language, [...(groups.get(language) ?? []), trackKey(index, track.id)]);
+    }
+  });
+  return groups;
+}
+
+// VIDEO-10: the choice of tracks: each video's tracks to tick, with what it leaves out or why it
+// offers none, and buttons that tick a language, all tracks or none.
+export function renderTrackChoice(choice) {
+  const { videos } = choice;
+  const hasMany = videos.length > 1;
+  dialogElements.tracksIntro.textContent = hasMany
+    ? fill(TEXT.tracksFromMany, { count: videos.length })
+    : fill(TEXT.tracksFromOne, { name: fileName(videos[0].path) });
+  const chips = [...tracksByLanguage(videos).keys()].map((language) => {
+    const chip = create("button", "", "");
+    chip.type = "button";
+    chip.dataset.language = language;
+    return chip;
+  });
+  const everyChoice = [TRACK_SELECTIONS.all, TRACK_SELECTIONS.none].map((selection) => {
+    const chip = create(
+      "button",
+      "",
+      selection === TRACK_SELECTIONS.all ? TEXT.tracksAll : TEXT.tracksNone,
+    );
+    chip.type = "button";
+    chip.dataset.select = selection;
+    return chip;
+  });
+  dialogElements.tracksLanguageChips.replaceChildren(...chips, ...everyChoice);
+  dialogElements.tracksList.replaceChildren(
+    ...videos.map((video, index) => videoChoice(video, index, hasMany)),
+  );
+  renderChosenTracks(choice);
+}
+
+function videoChoice(video, index, showsName) {
+  const section = create("section", "tracks-video");
+  if (showsName) {
+    const heading = create("h3");
+    heading.append(videoIcon(), fileName(video.path));
+    section.append(heading);
+  }
+  for (const track of video.tracks) {
+    section.append(trackChoice(track, trackKey(index, track.id)));
+  }
+  for (const note of video.notes) {
+    section.append(create("p", "track-choice-note", note));
+  }
+  return section;
+}
+
+function trackChoice(track, key) {
+  const label = create("label", "track-choice");
+  const box = create("input");
+  box.type = "checkbox";
+  box.dataset.key = key;
+  label.append(box, create("span", "", trackText(track)));
+  if (track.language) {
+    label.append(create("span", "language-badge", track.language));
+  }
+  if (PICTURE_FORMATS.includes(track.from)) {
+    label.append(create("span", "track-choice-note", TEXT.tracksFromPictures));
+  }
+  return label;
+}
+
+// VIDEO-10: the ticks, the language buttons and the count follow the choice, without rebuilding
+// the list, so the focus stays where it is.
+export function renderChosenTracks(choice) {
+  const { videos, chosen } = choice;
+  for (const box of dialogElements.tracksList.querySelectorAll("input[data-key]")) {
+    box.checked = chosen.has(box.dataset.key);
+  }
+  const groups = tracksByLanguage(videos);
+  for (const chip of dialogElements.tracksLanguageChips.querySelectorAll("[data-language]")) {
+    const keys = groups.get(chip.dataset.language) ?? [];
+    const language = chip.dataset.language || TEXT.tracksNoLanguage;
+    chip.textContent = fill(TEXT.tracksLanguageChip, { language, count: keys.length });
+    chip.setAttribute("aria-pressed", String(keys.every((key) => chosen.has(key))));
+  }
+  const total = videos.reduce((sum, video) => sum + video.tracks.length, 0);
+  const count = chosen.size;
+  dialogElements.tracksCount.textContent = fill(TEXT.tracksChosenCount, { count, total });
+  dialogElements.tracksConfirm.textContent = extractText(count);
+  dialogElements.tracksConfirm.disabled = count === 0;
+}
+
+function extractText(count) {
+  if (count === 0) {
+    return TEXT.tracksExtract;
+  }
+  return count === 1 ? TEXT.tracksExtractOne : fill(TEXT.tracksExtractCount, { count });
 }

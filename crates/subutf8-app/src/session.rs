@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use encoding_rs::{Encoding, UTF_8};
 use subutf8_core::batch::{
@@ -20,7 +20,7 @@ use subutf8_core::detection::{
     takes_manual_choice,
 };
 use subutf8_core::input_scan::{
-    AllowedArea, ChosenFile, ListedFile, SkippedPath, check_chosen_file, scan_folder,
+    AllowedArea, ChosenFile, ListedFile, SkipReason, SkippedPath, check_chosen_file, scan_folder,
 };
 use subutf8_core::language::{SubtitleLanguage, written_text};
 use subutf8_core::output_naming::{
@@ -33,9 +33,11 @@ use subutf8_core::report::Outcome;
 use subutf8_core::source_file::{ReadError, read_source};
 
 use crate::clock;
-use crate::constants::{FOLDER_AGREEMENT_MINIMUM_FILES, MAXIMUM_DROPPED_BYTES};
+use crate::constants::{FOLDER_AGREEMENT_MINIMUM_FILES, MAXIMUM_DROPPED_BYTES, STARTING_PERCENT};
 use crate::history::RecordedOutputs;
-use crate::videos::{ExtractedTrack, LeftOutTrack, MkvToolNix, VideoProblem, read_video};
+use crate::videos::{
+    ExtractedTrack, LeftOutTrack, MkvToolNix, TrackList, VideoProblem, list_tracks, read_video,
+};
 
 /// Why a file could not even be read when it was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,9 +444,14 @@ pub struct Session {
     pub settings: SessionSettings,
     pub conversion: Option<RunningConversion>,
     next_id: u64,
-    /// VIDEO-06: how many requests are reading videos, and the Cancel they share.
+    /// VIDEO-06: how many requests are reading videos, the Cancel they share, and how much of
+    /// the video being read has been read, in percent.
     video_reads: usize,
     video_read_cancel: Arc<AtomicBool>,
+    video_read_progress: Arc<AtomicU8>,
+    /// ACCESS-08 and VIDEO-10: videos opened with SubUTF8, waiting for the page to ask which of
+    /// their tracks to take out.
+    videos_to_choose: Vec<PathBuf>,
 }
 
 /// A file read and classified outside the session lock, ready to be listed.
@@ -686,11 +693,53 @@ pub fn gather(
 }
 
 /// VIDEO-02: what reading chosen videos needs: MKVToolNix, the data folder its private folders go
-/// in, and the Cancel that stops it.
+/// in, the Cancel that stops it, where it reports its progress (VIDEO-06), and the tracks chosen
+/// to take out, when the person chose some (VIDEO-10).
 pub struct VideoReading<'reading> {
     pub tools: Option<&'reading MkvToolNix>,
     pub data_folder: &'reading Path,
     pub cancel: &'reading AtomicBool,
+    pub progress: &'reading AtomicU8,
+    pub chosen: Option<&'reading [u32]>,
+}
+
+/// VIDEO-10: what listing a chosen path found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoListing {
+    Tracks(TrackList),
+    /// SAFE-11 to SAFE-13: the path cannot be chosen at all.
+    Skipped(SkipReason),
+    /// It is no video, or its tracks cannot be listed.
+    Unread(VideoProblem),
+}
+
+/// VIDEO-10: the tracks of chosen videos, listed without taking any out, so the person can choose
+/// among them. Each path is checked as a chosen file is (SAFE-11 to SAFE-13); once Cancel is
+/// pressed, the rest are not listed.
+pub fn list_videos(
+    paths: &[PathBuf],
+    area: &AllowedArea,
+    reading: &VideoReading<'_>,
+) -> Vec<(PathBuf, VideoListing)> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), list_video(path, area, reading)))
+        .collect()
+}
+
+fn list_video(path: &Path, area: &AllowedArea, reading: &VideoReading<'_>) -> VideoListing {
+    if reading.cancel.load(Ordering::Relaxed) {
+        return VideoListing::Unread(VideoProblem::Cancelled);
+    }
+    let video = match check_chosen_file(path, area) {
+        Ok(ChosenFile::Video(video)) => video,
+        Ok(ChosenFile::Subtitles(_)) => return VideoListing::Unread(VideoProblem::NotAVideo),
+        Err(reason) => return VideoListing::Skipped(reason),
+    };
+    match list_tracks(&video, reading.tools, reading.data_folder, reading.cancel) {
+        Ok(tracks) => VideoListing::Tracks(tracks),
+        Err(problem) => VideoListing::Unread(problem),
+    }
 }
 
 /// VIDEO-06: why a chosen video gave no rows.
@@ -769,6 +818,8 @@ fn read_tracks(
         reading.data_folder,
         language,
         reading.cancel,
+        reading.progress,
+        reading.chosen,
     );
     let found = match read {
         Ok(found) => found,
@@ -1026,6 +1077,8 @@ impl Session {
             next_id: 1,
             video_reads: 0,
             video_read_cancel: Arc::new(AtomicBool::new(false)),
+            video_read_progress: Arc::new(AtomicU8::new(STARTING_PERCENT)),
+            videos_to_choose: Vec::new(),
         }
     }
 
@@ -1045,53 +1098,86 @@ impl Session {
             .sum()
     }
 
-    /// Lists prepared files; a file already in the list appears once (SAFE-14) and is read
-    /// afresh, so it can be converted again. Files taking part in a running conversion are
-    /// left alone. A track takes its own language (UI-16), and nothing new goes past LIMIT-02.
-    /// Returns how many files were listed or refreshed.
-    pub fn add(&mut self, prepared: Vec<PreparedFile>) -> usize {
+    /// UI-21: what one request adds, and the listed files it adds again, go together in the order
+    /// they came: at the top of the list, or right below the row `after` names, so one addition
+    /// made of several requests keeps its own order. A listed file is read afresh in its new place
+    /// (SAFE-14), unless a conversion is running. The list keeps LIMIT-02 and LIMIT-03. Returns the
+    /// IDs of the rows, in their order.
+    pub fn add(&mut self, prepared: Vec<PreparedFile>, after: Option<u64>) -> Vec<u64> {
+        let can_refresh = self.conversion.is_none();
+        let mut held = self.held_bytes();
         let mut positions: HashMap<(PathBuf, Option<u32>), usize> = self
             .files
             .iter()
             .enumerate()
             .filter_map(|(position, file)| Some((listed_key(&file.origin)?, position)))
             .collect();
-        let mut held = self.held_bytes();
-        let mut added = 0;
+        let mut slots: Vec<Option<FileEntry>> = std::mem::take(&mut self.files)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut batch = Vec::new();
+        let mut in_batch = HashSet::new();
         for file in prepared {
             let key = listed_key(&file.origin);
-            let listed_position = key.as_ref().and_then(|key| positions.get(key).copied());
-            if let Some(position) = listed_position {
-                if self.conversion.is_none() {
-                    self.files[position].refresh(file);
-                    added += 1;
+            let listed = key.as_ref().and_then(|key| positions.get(key).copied());
+            let Some(position) = listed else {
+                let size = held_in_memory(&file.origin);
+                let is_full =
+                    slots.len() >= MAXIMUM_LISTED_FILES || held + size > MAXIMUM_DROPPED_BYTES;
+                if is_full {
+                    continue;
                 }
+                held += size;
+                let position = slots.len();
+                if let Some(key) = key {
+                    positions.insert(key, position);
+                }
+                slots.push(Some(self.new_entry(file)));
+                batch.push(position);
+                in_batch.insert(position);
+                continue;
+            };
+            if !can_refresh {
                 continue;
             }
-            let size = held_in_memory(&file.origin);
-            if self.room_left() == 0 || held + size > MAXIMUM_DROPPED_BYTES {
-                continue;
+            if let Some(entry) = slots[position].as_mut() {
+                entry.refresh(file);
             }
-            held += size;
-            if let Some(key) = key {
-                positions.insert(key, self.files.len());
+            if in_batch.insert(position) {
+                batch.push(position);
             }
-            self.files.push(FileEntry {
-                id: self.next_id,
-                language: own_language(&file.origin),
-                origin: file.origin,
-                classification: file.classification,
-                detection: file.detection,
-                copy_of: file.copy_of,
-                folder_agreement: file.folder_agreement,
-                misreading: file.misreading,
-                chosen_reading: None,
-                outcome: None,
-            });
-            self.next_id += 1;
-            added += 1;
         }
-        added
+        let rows: Vec<FileEntry> = batch
+            .iter()
+            .filter_map(|&position| slots[position].take())
+            .collect();
+        let ids = rows.iter().map(|file| file.id).collect();
+        let mut files: Vec<FileEntry> = slots.into_iter().flatten().collect();
+        let place = after
+            .and_then(|id| files.iter().position(|file| file.id == id))
+            .map_or(0, |position| position + 1);
+        files.splice(place..place, rows);
+        self.files = files;
+        ids
+    }
+
+    /// A new row, with the next ID; a track takes its own language (UI-16).
+    fn new_entry(&mut self, file: PreparedFile) -> FileEntry {
+        let entry = FileEntry {
+            id: self.next_id,
+            language: own_language(&file.origin),
+            origin: file.origin,
+            classification: file.classification,
+            detection: file.detection,
+            copy_of: file.copy_of,
+            folder_agreement: file.folder_agreement,
+            misreading: file.misreading,
+            chosen_reading: None,
+            outcome: None,
+        };
+        self.next_id += 1;
+        entry
     }
 
     /// LIMIT-01 and LIMIT-02: dropped files and videos' tracks live in memory, so their total is
@@ -1120,6 +1206,30 @@ impl Session {
 
     pub fn finish_video_read(&mut self) {
         self.video_reads = self.video_reads.saturating_sub(1);
+    }
+
+    /// VIDEO-06: what each video read reports its progress to.
+    pub fn video_read_progress(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.video_read_progress)
+    }
+
+    /// VIDEO-06: how much of the video being read has been read, in percent, while one is.
+    pub fn video_read_percent(&self) -> Option<u8> {
+        (self.video_reads > 0).then(|| self.video_read_progress.load(Ordering::Relaxed))
+    }
+
+    /// ACCESS-08 and VIDEO-10: videos opened with SubUTF8 wait until a page takes them.
+    pub fn queue_videos_to_choose(&mut self, videos: Vec<PathBuf>) {
+        self.videos_to_choose.extend(videos);
+    }
+
+    pub fn videos_to_choose(&self) -> usize {
+        self.videos_to_choose.len()
+    }
+
+    /// Only one page takes them, so one chooser opens however many tabs are open.
+    pub fn take_videos_to_choose(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.videos_to_choose)
     }
 
     pub fn listed_paths(&self) -> HashSet<PathBuf> {
@@ -1385,7 +1495,7 @@ mod tests {
             .iter()
             .map(|name| prepare(fixture(name), None))
             .collect();
-        assert_eq!(session.add(prepared), names.len());
+        assert_eq!(session.add(prepared, None).len(), names.len());
         let statuses: Vec<FileStatus> = session.files.iter().map(FileEntry::status).collect();
         assert_eq!(statuses[0], FileStatus::Ready(Reading::Whole(WINDOWS_1250)));
         assert!(matches!(
@@ -1423,10 +1533,13 @@ mod tests {
     #[test]
     fn garbled_file_is_repaired_or_kept() {
         let mut session = session();
-        session.add(vec![
-            prepare(fixture("garbled-romanian"), None),
-            prepare(fixture("utf8-romanian"), None),
-        ]);
+        session.add(
+            vec![
+                prepare(fixture("garbled-romanian"), None),
+                prepare(fixture("utf8-romanian"), None),
+            ],
+            None,
+        );
         let (garbled_id, utf8_id) = (session.files[0].id, session.files[1].id);
         let misreading = session.files[0].misreading.unwrap();
         session.choose_repair(garbled_id, true).unwrap();
@@ -1478,7 +1591,7 @@ mod tests {
             &RecordedOutputs::default(),
         );
         let mut session = session();
-        session.add(gathered.prepared);
+        session.add(gathered.prepared, None);
         for name in ["Film1.srt", "Film2.srt"] {
             assert_eq!(
                 status_by_name(&session, name),
@@ -1488,7 +1601,61 @@ mod tests {
         }
     }
 
-    /// SAFE-14: listed once; adding it again makes it ready to convert again.
+    /// UI-21: each addition goes to the top in its own order, a file added again moves up with it
+    /// and keeps its ID, a later part of the same addition goes below the row it names, and a
+    /// row that is not listed puts it at the top.
+    #[test]
+    fn latest_additions_come_first() {
+        let mut session = session();
+        let names = |session: &Session| -> Vec<String> {
+            session.files.iter().map(FileEntry::display_name).collect()
+        };
+        let first = session.add(
+            vec![
+                prepare(fixture("windows-1250-romanian"), None),
+                prepare(fixture("utf8-romanian"), None),
+            ],
+            None,
+        );
+        assert_eq!(first.len(), 2);
+        let later = session.add(vec![prepare(fixture("ascii-only"), None)], None);
+        assert_eq!(
+            names(&session),
+            [
+                "ascii-only.srt",
+                "windows-1250-romanian.srt",
+                "utf8-romanian.srt"
+            ]
+        );
+        let again = session.add(vec![prepare(fixture("utf8-romanian"), None)], None);
+        assert_eq!(again, [first[1]]);
+        assert_eq!(
+            names(&session),
+            [
+                "utf8-romanian.srt",
+                "ascii-only.srt",
+                "windows-1250-romanian.srt"
+            ]
+        );
+        session.add(
+            vec![prepare(fixture("short-romanian"), None)],
+            Some(later[0]),
+        );
+        assert_eq!(
+            names(&session),
+            [
+                "utf8-romanian.srt",
+                "ascii-only.srt",
+                "short-romanian.srt",
+                "windows-1250-romanian.srt",
+            ]
+        );
+        session.add(vec![prepare(fixture("empty"), None)], Some(u64::MAX));
+        assert_eq!(names(&session)[0], "empty.srt");
+    }
+
+    /// SAFE-14: listed once; adding it again makes it ready to convert again, and the same file
+    /// twice in one addition is one row.
     #[test]
     fn adding_a_listed_file_again_refreshes_it() {
         let mut session = session();
@@ -1497,10 +1664,10 @@ mod tests {
             prepare(fixture("windows-1250-romanian"), None),
             prepare(fixture("windows-1250-romanian"), None),
         ];
-        assert_eq!(session.add(first), 1);
+        assert_eq!(session.add(first, None).len(), 1);
         session.files[0].outcome = Some(Outcome::Skipped(SkipCause::AlreadyExists));
         session.files[0].chosen_reading = Some(Reading::Whole(WINDOWS_1250));
-        assert_eq!(session.add(second), 2);
+        assert_eq!(session.add(second, None).len(), 1);
         assert_eq!(session.files.len(), 1);
         assert_eq!(session.files[0].outcome, None);
         assert_eq!(session.files[0].chosen_reading, None);
@@ -1510,7 +1677,7 @@ mod tests {
     #[test]
     fn only_converted_files_leave_the_next_conversion() {
         let mut session = session();
-        session.add(vec![prepare(fixture("windows-1250-romanian"), None)]);
+        session.add(vec![prepare(fixture("windows-1250-romanian"), None)], None);
         let file = &mut session.files[0];
         file.outcome = Some(Outcome::Skipped(SkipCause::AlreadyExists));
         assert_eq!(file.pending_reading(), Some(Reading::Whole(WINDOWS_1250)));
@@ -1532,11 +1699,9 @@ mod tests {
     #[test]
     fn manual_choice_makes_a_file_ready_or_is_refused() {
         let mut session = session();
-        session.add(vec![prepare(fixture("short-romanian"), None)]);
-        session.add(vec![prepare(fixture("utf8-romanian"), None)]);
-        let short_id = session.files[0].id;
-        let utf8_id = session.files[1].id;
-        let short_bytes = origin_bytes(&session.files[0].origin).unwrap();
+        let short_id = session.add(vec![prepare(fixture("short-romanian"), None)], None)[0];
+        let utf8_id = session.add(vec![prepare(fixture("utf8-romanian"), None)], None)[0];
+        let short_bytes = origin_bytes(&session.find(short_id).unwrap().origin).unwrap();
         session
             .choose_reading(short_id, Reading::Whole(WINDOWS_1250), &short_bytes)
             .unwrap();
@@ -1544,7 +1709,7 @@ mod tests {
             session.find(short_id).unwrap().status(),
             FileStatus::Ready(Reading::Whole(WINDOWS_1250))
         );
-        let utf8_bytes = origin_bytes(&session.files[1].origin).unwrap();
+        let utf8_bytes = origin_bytes(&session.find(utf8_id).unwrap().origin).unwrap();
         assert_eq!(
             session.choose_reading(utf8_id, Reading::Whole(WINDOWS_1250), &utf8_bytes),
             Err(SessionProblem::ManualChoice(
@@ -1581,7 +1746,7 @@ mod tests {
             &RecordedOutputs::default(),
         );
         let mut session = session();
-        session.add(gathered.prepared);
+        session.add(gathered.prepared, None);
         let statuses: HashMap<String, FileStatus> = session
             .files
             .iter()
@@ -1631,7 +1796,7 @@ mod tests {
             &RecordedOutputs::default(),
         );
         let mut session = session();
-        session.add(gathered.prepared);
+        session.add(gathered.prepared, None);
         assert_eq!(
             status_by_name(&session, "Film.ro.srt"),
             FileStatus::ConvertedCopy("Film.srt")
@@ -1650,7 +1815,7 @@ mod tests {
             relative_folder: PathBuf::new(),
         };
         let mut session = session();
-        session.add(vec![prepare(origin, None)]);
+        session.add(vec![prepare(origin, None)], None);
         let file = &session.files[0];
         assert_eq!(
             file.status(),
@@ -1703,7 +1868,7 @@ mod tests {
             .iter()
             .map(|origin| prepare(origin.clone(), None))
             .collect();
-        assert_eq!(session.add(prepared), 3);
+        assert_eq!(session.add(prepared, None).len(), 3);
         let languages: Vec<Option<&str>> = session
             .files
             .iter()
@@ -1713,7 +1878,12 @@ mod tests {
         let first = session.files[0].id;
         let english = SubtitleLanguage::parse("en").ok();
         session.set_file_language(first, english).unwrap();
-        assert_eq!(session.add(vec![prepare(origins[0].clone(), None)]), 1);
+        assert_eq!(
+            session
+                .add(vec![prepare(origins[0].clone(), None)], None)
+                .len(),
+            1
+        );
         assert_eq!(session.files.len(), 3);
         assert_eq!(
             session.files[0].language,
@@ -1732,16 +1902,21 @@ mod tests {
         session.cancel();
         assert!(cancel.load(Ordering::Relaxed));
         let data = tempfile::tempdir().unwrap();
+        let progress = session.video_read_progress();
         let reading = VideoReading {
             tools: None,
             data_folder: data.path(),
             cancel: &cancel,
+            progress: &progress,
+            chosen: None,
         };
         let video = PathBuf::from("/media/Film.mkv");
         let read = read_videos(std::slice::from_ref(&video), 10, 10, None, &reading);
         let cancelled = VideoSkip::Unread(VideoProblem::Cancelled);
         assert_eq!(read.skipped, [(video, cancelled)]);
+        assert_eq!(session.video_read_percent(), Some(STARTING_PERCENT));
         session.finish_video_read();
+        assert_eq!(session.video_read_percent(), None);
         assert!(!session.start_video_read().load(Ordering::Relaxed));
     }
 
@@ -1757,10 +1932,13 @@ mod tests {
         );
         let tools = installed_tools();
         let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(STARTING_PERCENT);
         let reading = VideoReading {
             tools: Some(&tools),
             data_folder: folder.path(),
             cancel: &cancel,
+            progress: &progress,
+            chosen: None,
         };
         let videos = [video.clone()];
         let roomy = read_videos(&videos, 10, MAXIMUM_DROPPED_BYTES, None, &reading);
@@ -1792,7 +1970,7 @@ mod tests {
             &RecordedOutputs::default(),
         );
         let mut session = session();
-        session.add(gathered.prepared);
+        session.add(gathered.prepared, None);
         session
     }
 

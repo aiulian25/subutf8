@@ -21,6 +21,8 @@
   --radius: 8px;
   --font: system-ui, sans-serif;
   --font-monospace: ui-monospace, monospace;
+  /* VIDEO-01: a screen with a play mark, wherever a video is meant. */
+  --video-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M2.5 2.5h11A1.5 1.5 0 0 1 15 4v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V4a1.5 1.5 0 0 1 1.5-1.5zM6.5 5.5v5l4-2.5z'/%3E%3C/svg%3E");
 }
 
 /* UI-13: the saved theme; "system" follows the desktop's own light or dark setting. */
@@ -230,6 +232,15 @@ select {
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6.5 1a5.5 5.5 0 0 1 4.38 8.83l3.9 3.9-1.06 1.06-3.9-3.9A5.5 5.5 0 1 1 6.5 1zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8z'/%3E%3C/svg%3E");
 }
 
+/* VIDEO-01 and UI-20: a video, and a subtitle file. */
+.icon-video {
+  mask-image: var(--video-icon);
+}
+
+.icon-subtitles {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 1h6L13 4.5v9A1.5 1.5 0 0 1 11.5 15h-8A1.5 1.5 0 0 1 2 13.5v-11A1.5 1.5 0 0 1 3.5 1zM9 1.8V5h3.2z'/%3E%3C/svg%3E");
+}
+
 .icon-settings {
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6.9 1h2.2l.35 1.8 1.1.46 1.52-1.03 1.56 1.56-1.03 1.52.46 1.1L15 6.9v2.2l-1.8.35-.46 1.1 1.03 1.52-1.56 1.56-1.52-1.03-1.1.46L9.1 15H6.9l-.35-1.8-1.1-.46-1.52 1.03-1.56-1.56 1.03-1.52-.46-1.1L1 9.1V6.9l1.8-.35.46-1.1-1.03-1.52 1.56-1.56 1.52 1.03 1.1-.46zM8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z'/%3E%3C/svg%3E");
 }
@@ -321,6 +332,31 @@ select {
   font-size: 13px;
 }
 
+/* UI-20: the button and the line that say a video's subtitles can be taken out. */
+.extract-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.extract-message {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+
+.extract-message::before {
+  content: "";
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: var(--accent);
+  mask: var(--video-icon) no-repeat center / contain;
+}
+
 .write-skipped-button {
   align-self: flex-start;
   overflow-wrap: anywhere;
@@ -384,6 +420,18 @@ select {
   overflow-wrap: anywhere;
 }
 
+/* UI-20: a row that is a video's subtitle track carries the video mark. */
+.file-track.from-video {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.file-track.from-video .icon {
+  width: 12px;
+  height: 12px;
+}
+
 .file-track,
 .file-folder,
 .file-reason,
@@ -443,10 +491,62 @@ select {
   line-height: 24px;
 }
 
-.empty-list {
-  padding: 24px;
+/* UI-20: while the list is empty, what SubUTF8 does with files and with videos. */
+.empty-guide {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  padding: 16px;
+}
+
+.guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+
+.guide-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.guide-card h3 .icon {
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+}
+
+.guide-card p {
   color: var(--text-muted);
-  text-align: center;
+  font-size: 13px;
+}
+
+.guide-example {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-monospace);
+  font-size: 12px;
+}
+
+.guide-example code {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.guide-arrow {
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .preview-pane {
@@ -502,6 +602,23 @@ select {
   padding-left: 18px;
   color: var(--review);
   font-size: 13px;
+}
+
+/* UI-20: where a video's track will be written, and that the video stays as it is. */
+.extract-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 4px;
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+
+.extract-note .icon {
+  margin-top: 2px;
+  color: var(--accent);
 }
 
 /* VIDEO-08: text read from pictures needs checking. */
@@ -761,9 +878,14 @@ select {
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 1h6L13 4.5v9A1.5 1.5 0 0 1 11.5 15h-8A1.5 1.5 0 0 1 2 13.5v-11A1.5 1.5 0 0 1 3.5 1zM9 1.8V5h3.2z'/%3E%3C/svg%3E");
 }
 
-/* VIDEO-01: a screen with a play mark. */
+/* VIDEO-01. */
 .browse-video::before {
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M2.5 2.5h11A1.5 1.5 0 0 1 15 4v8a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V4a1.5 1.5 0 0 1 1.5-1.5zM6.5 5.5v5l4-2.5z'/%3E%3C/svg%3E");
+  mask-image: var(--video-icon);
+}
+
+.browse-intro {
+  color: var(--text-muted);
+  font-size: 13px;
 }
 
 .browse-message {
@@ -783,6 +905,7 @@ select {
 .browse-buttons {
   display: flex;
   gap: 8px;
+  margin-left: auto;
 }
 
 .checkbox-label {
@@ -820,6 +943,93 @@ select {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* VIDEO-10: which tracks of the chosen videos to take out. */
+.tracks-dialog {
+  width: min(680px, 94vw);
+  max-height: 88vh;
+}
+
+.tracks-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tracks-languages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.tracks-language-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tracks-language-chips button {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+}
+
+.tracks-language-chips button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--surface-selected);
+}
+
+.tracks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.tracks-video {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tracks-video h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.tracks-video h3 .icon {
+  color: var(--accent);
+}
+
+.track-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.track-choice:hover {
+  background: var(--surface-muted);
+}
+
+.track-choice .language-badge {
+  margin-left: 0;
+}
+
+.track-choice-note {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .dialog-heading {

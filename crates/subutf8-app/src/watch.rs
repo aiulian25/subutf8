@@ -207,7 +207,7 @@ fn convert_settled(
         });
     }
     if !for_review.is_empty() {
-        app.session().add(for_review);
+        app.session().add(for_review, None);
     }
     let outcomes = run_batch(
         &jobs,

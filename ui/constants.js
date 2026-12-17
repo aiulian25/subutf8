@@ -6,6 +6,8 @@ export const CONTENT_TYPE_HEADER = "content-type";
 export const JSON_CONTENT_TYPE = "application/json";
 export const BINARY_CONTENT_TYPE = "application/octet-stream";
 export const UPLOAD_NAME_PARAMETER = "name";
+// UI-21: the row a dropped file goes below, so the files of one drop keep their order.
+export const UPLOAD_AFTER_PARAMETER = "after";
 
 export const ROUTES = {
   state: "/api/state",
@@ -13,6 +15,8 @@ export const ROUTES = {
   languages: "/api/languages",
   browse: "/api/browse",
   add: "/api/add",
+  videoTracks: "/api/videos/tracks",
+  takeVideos: "/api/videos/take",
   upload: "/api/upload",
   files: "/api/files",
   clear: "/api/clear",
@@ -45,7 +49,9 @@ export const UNAUTHORIZED_STATUS = 401;
 export const NETWORK_FAILURE_STATUS = 0;
 
 export const MODES = { desktop: "desktop", container: "container" };
-export const BROWSE_MODES = { files: "files", folder: "folder" };
+export const BROWSE_MODES = { files: "files", videos: "videos", folder: "folder" };
+// VIDEO-10: the choice of tracks can tick every track, or none, besides a language's.
+export const TRACK_SELECTIONS = { all: "all", none: "none" };
 export const PATH_SEPARATOR = "/";
 export const SHORT_PATH_PARTS = 2;
 // NAME-11: a Browse row for a file whose name is not UTF-8 is known by its path's bytes.
@@ -63,6 +69,7 @@ export const REASONS = {
   folderAgrees: "folder-agrees",
   folderNotWritable: "folder-not-writable",
   notSubrip: "not-subrip",
+  noSubripTracks: "no-subrip-tracks",
 };
 
 // VIDEO-03: what a video's track holds when SubUTF8 does not read it, by its Matroska codec ID;
@@ -270,8 +277,12 @@ export const TEXT = {
   uploading: "Adding dropped files: {current} of {total}",
   converting: "Converting {finished} of {total}",
   readingVideo: "Reading subtitles from {name} ({current} of {total})…",
+  readingVideoPercent: "Reading subtitles from {name} ({current} of {total})… {percent}%",
+  // VIDEO-10: before any track is read, its video is asked which tracks it holds.
+  listingTracks: "Looking for subtitles in {name}…",
+  listingTracksMany: "Looking for subtitles in {total} videos…",
   notSrtDropped: "Not .srt files, so skipped: {count}.",
-  videosNotDropped: "Videos cannot be dropped into the browser; use Browse.",
+  videosNotDropped: "Videos cannot be dropped into the browser; use Extract from video.",
   videoInFolders: "1 video in these folders was not read; select it to add its subtitles.",
   videosInFolders:
     "{count} videos in these folders were not read; select them to add their subtitles.",
@@ -279,7 +290,7 @@ export const TEXT = {
   otherTracks: "{name}: {count} tracks are {kinds}, which SubUTF8 does not convert.",
   kindSeparator: ", ",
   trackProblem: "{name}: {reason}",
-  trackLabel: "Track {id}",
+  trackLabel: "Subtitle track {id}",
   trackForced: "forced",
   trackHearingImpaired: "SDH",
   trackFrom: "from {format}",
@@ -317,10 +328,56 @@ export const TEXT = {
   crumbRoot: "/",
   crumbSeparator: "›",
   folderLabel: "{name}, folder",
-  dropHintBrowser: "Dropped files are written to the output folder.",
-  dropHintWindow: "Dropped files and folders are converted where they are.",
+  dropHintBrowser:
+    "Dropped files are written to the output folder. To take subtitles out of a video, use Extract from video.",
+  dropHintWindow:
+    "Subtitle files are converted where they are. A video gives one .srt for each of its subtitle tracks, saved beside it.",
   dropTitleBrowser: "Drop .srt files or folders here",
-  dropTitleWindow: "Drop .srt files, videos or folders here",
+  dropTitleWindow: "Drop subtitle files, folders or videos here",
+  // UI-20: while the list is empty, it says what SubUTF8 does with files and with videos.
+  guideFilesBrowser:
+    "Add .srt files or whole folders with Browse, or drop them here. SubUTF8 finds the old encoding, shows the text before anything is written, and saves a UTF-8 copy.",
+  guideFilesWindow:
+    "Add .srt files or whole folders. SubUTF8 finds the old encoding, shows the text before anything is written, and saves a UTF-8 copy.",
+  guideVideosBrowser:
+    "Choose a video with Extract from video. Each subtitle track inside it becomes a row here, and Convert saves it as its own .srt. The video is not changed.",
+  guideVideosWindow:
+    "Choose or drop a video, such as .mkv or .mp4. Each subtitle track inside it becomes a row here, and Convert saves it as its own .srt beside the video. The video is not changed.",
+  // UI-20: what reading a video gave, and where Convert will write its tracks.
+  trackExtractedBeside:
+    "{name}: 1 subtitle track extracted. Convert saves it as its own .srt beside the video.",
+  tracksExtractedBeside:
+    "{name}: {count} subtitle tracks extracted. Convert saves each as its own .srt beside the video.",
+  trackExtractedToOutput:
+    "{name}: 1 subtitle track extracted. Convert saves it as its own .srt in the output folder.",
+  tracksExtractedToOutput:
+    "{name}: {count} subtitle tracks extracted. Convert saves each as its own .srt in the output folder.",
+  extractedNoteBeside:
+    "Taken from the video {video}. Convert saves this track beside it as {output}; the video is not changed.",
+  extractedNoteToOutput:
+    "Taken from the video {video}. Convert saves this track in the output folder as {output}; the video is not changed.",
+  // UI-20: Browse for videos lists folders and videos only, and extracts the chosen ones.
+  browseVideosTitle: "Extract subtitles from videos",
+  browseVideosIntro:
+    "Videos and folders only. Each subtitle track becomes a row in the list; nothing is written until you convert.",
+  extractSelected: "Extract",
+  extractOneSelected: "Extract from 1 video",
+  extractSelectedCount: "Extract from {count} videos",
+  emptyVideoFolder: "No folders or videos here.",
+  // VIDEO-10: the choice of tracks to take out of the chosen videos.
+  tracksFromOne:
+    "From {name}. Only the tracks you tick are read and added to the list; nothing is written until you convert.",
+  tracksFromMany:
+    "From {count} videos. Only the tracks you tick are read and added to the list; nothing is written until you convert.",
+  tracksLanguageChip: "{language} · {count}",
+  tracksNoLanguage: "no language",
+  tracksFromPictures: "read with OCR, which takes longer",
+  tracksAll: "All",
+  tracksNone: "None",
+  tracksExtract: "Extract",
+  tracksExtractOne: "Extract 1 track",
+  tracksExtractCount: "Extract {count} tracks",
+  tracksChosenCount: "{count} of {total} chosen",
   encodingForSelected: "Encoding for the {count} selected files",
   encodingRefused: "{count} selected files kept their encoding. First: {name}: {reason}",
   languageRefused: "{count} selected files kept their language. First: {name}: {reason}",
@@ -522,6 +579,7 @@ export const VIDEO_EXTENSIONS = [
 // the same names.
 export const NATIVE_PICKS = {
   files: "files",
+  videos: "videos",
   folders: "folders",
   outputFolder: "output-folder",
   dropped: "dropped",
